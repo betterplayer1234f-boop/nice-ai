@@ -781,9 +781,9 @@ async function execTool(root: string, name: string, args: Record<string, unknown
       let after: string;
       if (name === "edit_file") {
         if (!exists) throw new Error(`${p} does not exist. Use create_file for new files.`);
-        after = applyEdit(before, str("old_text"), str("new_text"));
+        after = applyEdit(before, str("old_text"), realText(str("new_text"), "new_text"));
       } else {
-        after = str("content");
+        after = realText(str("content"), "content");
       }
       return reviewAndWrite(root, itemId, p, before, after, exists);
     }
@@ -796,7 +796,7 @@ async function execTool(root: string, name: string, args: Record<string, unknown
       let after = before;
       edits.forEach((e, i) => {
         try {
-          after = applyEdit(after, String(e.old_text ?? ""), String(e.new_text ?? ""));
+          after = applyEdit(after, String(e.old_text ?? ""), realText(String(e.new_text ?? ""), "new_text"));
         } catch (err) {
           throw new Error(`edit ${i + 1} of ${edits.length}: ${(err as Error).message}\nNothing was changed.`);
         }
@@ -964,6 +964,7 @@ How to work:
 - Make small, targeted changes with edit_file / multi_edit (exact old_text, unique). Use create_file only for new files or full rewrites.
 - Keep the existing code style. Don't touch unrelated code.
 - You can see images: use view_image on reference pictures, mockups or screenshots in the project when they matter.
+- In your earlier tool calls, file contents are replaced by "⟪omitted from memory …⟫" to save memory. That marker is NOT code: never copy it into a file — always write the real content.
 - Your memory is small. Don't read big files again and again: use file_outline to recall what a file contains, and read only the lines you need (start_line/end_line).
 - For big projects, write one file at a time and keep going until everything is written. Don't re-check finished files unless something is broken.
 ${
@@ -997,6 +998,27 @@ ${tree.join("\n")}`;
   return s;
 }
 
+/**
+ * Memory marker for file contents of OLD tool calls. Local models imitate earlier calls, so the marker
+ * must not look like content — and anything that still contains it is refused (see realText), never written.
+ */
+const omitted = (lines: number) => `⟪omitted from memory: ${lines} lines, already saved on disk — this is NOT file content⟫`;
+// the second form is the marker of NiceAI 1.1.0 (still inside saved sessions)
+const OMIT_LINE = /^\s*(⟪omitted[^⟫]*⟫|\[\d+ lines – already written to the file\])\s*$/;
+
+/** File text from the model without memory markers. Throws when the model sent only the marker. */
+export function realText(text: string, what: string): string {
+  const lines = text.split("\n");
+  if (!lines.some((l) => OMIT_LINE.test(l))) return text;
+  const clean = lines.filter((l) => !OMIT_LINE.test(l)).join("\n");
+  if (!clean.trim())
+    throw new Error(
+      `Your ${what} is only the memory marker "⟪omitted …⟫", not real code. NOTHING was written. ` +
+        "Send the complete, real file content (write big files in parts: create_file for the first part, then edit_file to append the rest).",
+    );
+  return clean.replace(/^\n+/, "");
+}
+
 /** Old tool calls carry whole file contents (create_file/edit_file). The file is on disk now, so drop them. */
 function shrinkOldToolArgs(api: ApiMsg[]) {
   const lastAssistant = api.map((m) => m.role).lastIndexOf("assistant");
@@ -1006,7 +1028,10 @@ function shrinkOldToolArgs(api: ApiMsg[]) {
       if (tc.function.arguments.length < 400) continue;
       try {
         const a = JSON.parse(tc.function.arguments);
-        for (const k of ["content", "new_text", "old_text"]) if (typeof a[k] === "string" && a[k].length > 200) a[k] = `[${a[k].split("\n").length} lines – already written to the file]`;
+        for (const k of ["content", "new_text", "old_text"]) if (typeof a[k] === "string" && a[k].length > 200) a[k] = omitted(a[k].split("\n").length);
+        if (Array.isArray(a.edits))
+          for (const e of a.edits as Record<string, unknown>[])
+            for (const k of ["new_text", "old_text"]) if (typeof e[k] === "string" && (e[k] as string).length > 200) e[k] = omitted((e[k] as string).split("\n").length);
         tc.function.arguments = JSON.stringify(a);
       } catch {
         /* leave as is */
