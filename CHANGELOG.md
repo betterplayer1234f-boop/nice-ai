@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.1.1] - 2026-12-04
+
+### Fixed
+- **Coding agent wrote "[N lines – already written to the file]" into files instead of code.** To save memory NiceAI shortens file contents in older steps; local models copied that note into new files. The note now looks nothing like code, and any write that contains only the note is refused — the agent is told to send the real content.
+
 ## [1.1.0] - 2026-12-04
 
 ### Qwen4
