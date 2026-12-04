@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.1.3] - 2026-12-04
+
+### Fixed
+- **"couldn't bind HTTP server socket … port 8686" after updating.** The update restart now stops the model engine first, and loading a model checks the port: an old NiceAI engine still holding it is stopped automatically; if a different program uses the port, NiceAI tells you instead of failing with an engine log.
+
 ## [1.1.2] - 2026-12-04
 
 ### Improved
