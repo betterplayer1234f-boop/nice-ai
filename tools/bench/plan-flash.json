@@ -1,0 +1,92 @@
+[
+ {
+  "name": "flash-mtp1-lmnone",
+  "model": "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "768",
+   "-c",
+   "32768",
+   "-ctk",
+   "q4_0",
+   "-ctv",
+   "q4_0",
+   "-t",
+   "8",
+   "--spec-type",
+   "draft-mtp",
+   "--spec-draft-n-max",
+   "1",
+   "-lm",
+   "none"
+  ]
+ },
+ {
+  "name": "flash-mtp1-mmap",
+  "model": "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "768",
+   "-c",
+   "32768",
+   "-ctk",
+   "q4_0",
+   "-ctv",
+   "q4_0",
+   "-t",
+   "8",
+   "--spec-type",
+   "draft-mtp",
+   "--spec-draft-n-max",
+   "1"
+  ]
+ },
+ {
+  "name": "flash-mtp2-lmnone",
+  "model": "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "768",
+   "-c",
+   "32768",
+   "-ctk",
+   "q4_0",
+   "-ctv",
+   "q4_0",
+   "-t",
+   "8",
+   "--spec-type",
+   "draft-mtp",
+   "--spec-draft-n-max",
+   "2",
+   "-lm",
+   "none"
+  ]
+ },
+ {
+  "name": "flash-mtp0-lmnone",
+  "model": "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "768",
+   "-c",
+   "32768",
+   "-ctk",
+   "q4_0",
+   "-ctv",
+   "q4_0",
+   "-t",
+   "8",
+   "-lm",
+   "none"
+  ]
+ }
+]

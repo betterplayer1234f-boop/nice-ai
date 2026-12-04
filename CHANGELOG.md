@@ -1,0 +1,26 @@
+# Changelog
+
+## [1.1.0] - 2026-12-04
+
+### Qwen4
+- Runs **Qwen4-35B-A3B** (llama.cpp b12977+): Quality (UD-Q4_K_XL), Fast (UD-Q3_K_XL) and new **Flash** (UD-IQ2_XXS) modes.
+- Auto-tuning measured on an RTX 3060 12 GB: 1 MTP draft token, threads = physical cores, faster CPU weight layout where it helps. Flash reaches 67–83 tok/s.
+- Thinking depth now maps to the levels each model supports (Qwen4: low / high / xhigh). Fixes "medium effort is not supported".
+- Qwen4's separate `mtp-*.gguf` draft files are recognised and hidden from the model list.
+
+### Coding agent
+- **Checks its own work**: `check_project` (type check, lint, build, tests), a hidden **browser** (screenshots the model looks at, console errors, failed requests, clicking and typing) and **background dev servers**.
+- Asks itself to verify before finishing when it changed files.
+- New tools: `find_files`, `multi_edit`, `update_plan` (live plan card), web search.
+- **One-click workflows**: Fix all errors, Check in browser, Write & run tests, Review my changes, Explain this project, and your own saved workflows.
+- **Subagents** (off by default): helpers with their own memory, on this PC or on another PC's NiceAI. Only used when you ask for them.
+- **Tokens, tok/s and what the task would cost through a paid API**, per task and live.
+- New conversation layout with a session panel (project, context, usage, changed files, servers) and an Agent / Editor switch.
+
+### App
+- Chat ↔ Code transition: the message box morphs between the pages.
+- **Auto-update** from GitHub Releases (check at start and every 30 min, one-click install, checksum-verified).
+- "Lock model in RAM" works with the new llama.cpp `--load-mode`.
+
+## [1.0.0] - 2026-11-09
+- First version: local chat, code, create (image/video), knowledge, voice, PC control.

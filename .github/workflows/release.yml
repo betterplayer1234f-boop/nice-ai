@@ -1,0 +1,77 @@
+name: Release
+
+# Push a tag like v1.2.0 (tools/release.sh does it) → this builds NiceAI and publishes a GitHub Release.
+# Every installed NiceAI checks the latest release and offers the update.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Build Linux (x86_64)
+    # Ubuntu 24.04 = glibc 2.39: the build runs on Ubuntu 24.04+, Mint 22+, Debian 13, Arch, Fedora 40+
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version must match the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          grep -q "\"version\": \"$V\"" package.json || { echo "::error::package.json version is not $V"; exit 1; }
+          grep -q "\"version\": \"$V\"" src-tauri/tauri.conf.json || { echo "::error::tauri.conf.json version is not $V"; exit 1; }
+          grep -q "^version = \"$V\"" src-tauri/Cargo.toml || { echo "::error::Cargo.toml version is not $V"; exit 1; }
+
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libudev-dev patchelf
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install
+        run: npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Build
+        run: npx tauri build --bundles deb
+
+      - name: Collect release files
+        run: |
+          mkdir out
+          cp src-tauri/target/release/bundle/deb/*.deb out/
+          cp src-tauri/target/release/niceai out/niceai-linux-x86_64
+          cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          awk -v v="[$V]" 'index($0, "## " v) == 1 {p=1; next} /^## /{p=0} p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "NiceAI $V" > notes.md
+          cat notes.md
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: out/*
+          body_path: notes.md
+          make_latest: true

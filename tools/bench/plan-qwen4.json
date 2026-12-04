@@ -1,0 +1,200 @@
+[
+ {
+  "name": "q4-app-default",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "32768",
+   "-ctk",
+   "q4_0",
+   "-ctv",
+   "q4_0"
+  ]
+ },
+ {
+  "name": "q4-kvq8",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "32768",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0"
+  ]
+ },
+ {
+  "name": "q4-kvq8-t8",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "32768",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0",
+   "-t",
+   "8"
+  ]
+ },
+ {
+  "name": "q4-kvq8-mtp1-builtin",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "32768",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0",
+   "--spec-type",
+   "draft-mtp",
+   "--spec-draft-n-max",
+   "1"
+  ]
+ },
+ {
+  "name": "q4-kvq8-mtp2-builtin",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "32768",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0",
+   "--spec-type",
+   "draft-mtp",
+   "--spec-draft-n-max",
+   "2"
+  ]
+ },
+ {
+  "name": "q4-kvq8-mtp2-file",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "32768",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0",
+   "--spec-type",
+   "draft-mtp",
+   "--spec-draft-n-max",
+   "2",
+   "-md",
+   "/home/you/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+  ]
+ },
+ {
+  "name": "q4-kvq8-mtp3-builtin",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "32768",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0",
+   "--spec-type",
+   "draft-mtp",
+   "--spec-draft-n-max",
+   "3"
+  ]
+ },
+ {
+  "name": "q4-kvq8-ub2048",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "32768",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0",
+   "-ub",
+   "2048"
+  ]
+ },
+ {
+  "name": "q4-kvq8-fitt600",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "600",
+   "-c",
+   "32768",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0"
+  ]
+ },
+ {
+  "name": "q4-ctx64k-kvq8",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "65536",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0"
+  ]
+ },
+ {
+  "name": "q4-ctx128k-kvq8",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "args": [
+   "-fa",
+   "on",
+   "-fitt",
+   "1280",
+   "-c",
+   "131072",
+   "-ctk",
+   "q8_0",
+   "-ctv",
+   "q8_0"
+  ]
+ }
+]
