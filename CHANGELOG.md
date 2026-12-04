@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.1.2] - 2026-12-04
+
+### Improved
+- **The coding agent keeps its plan checklist up to date.** It ticks steps by number (`done=[3]`) as soon as they are finished, gets a short reminder after milestones (file written, checks run, page opened) when it forgot, and must tick or explain every open step before it finishes — no more plans stuck at 0/8.
+
 ## [1.1.1] - 2026-12-04
 
 ### Fixed
