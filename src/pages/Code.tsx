@@ -5,7 +5,7 @@ import {
   FolderOpen, Folder, FileText, ChevronRight, GitBranch, Search, Files, X, Pin, PinOff, Play, Square, Check, Ban, Terminal as TermIcon,
   RefreshCw, Brain, Bot, MessageSquare, Plus, Loader2, AlertTriangle, ChevronDown, Bug, MessageSquareCode, FlaskConical, Gauge,
   Upload, GitCommit, Save, Circle, PanelLeft, Maximize2, Minimize2, Image as ImageIcon, Monitor, ArrowUp, PenLine,
-  Globe, Server, ShieldCheck, ListChecks, Coins, Workflow, ScanSearch, Power, Zap, Paperclip, Users, Code2, PanelRight, Cpu, FileCode2,
+  Globe, Server, ShieldCheck, ListChecks, Coins, Workflow, ScanSearch, Power, Zap, Paperclip, Users, Code2, PanelRight, Cpu, FileCode2, Layers,
 } from "lucide-react";
 import {
   useCode, fsApi, git, openFile, openProject, closeTab, newSession, runAgent, stopAgent, decide, quickAction, aiCommitMessage,
@@ -756,7 +756,7 @@ function WorkflowBar({ disabled }: { disabled: boolean }) {
 
 /** Reads, searches, outlines … are "quiet": consecutive ones collapse into one line. */
 const isQuiet = (it: Item) =>
-  it.kind === "tool" && !it.diff && it.command === undefined && !it.image && it.name !== "run_subagent" && it.name !== "self_check" && !it.sub && (it.status === "done" || it.status === "error");
+  it.kind === "tool" && !it.diff && it.command === undefined && !it.image && it.name !== "run_subagent" && it.name !== "self_check" && it.name !== "compact" && !it.sub && (it.status === "done" || it.status === "error");
 
 type Row = { kind: "item"; it: Item } | { kind: "group"; id: string; items: Extract<Item, { kind: "tool" }>[] };
 
@@ -1102,6 +1102,7 @@ function toolIcon(name: string, status: string) {
   if (name === "check_project") return <ShieldCheck size={12} />;
   if (name === "update_plan") return <ListChecks size={12} />;
   if (name === "run_subagent") return <Users size={12} />;
+  if (name === "compact") return <Layers size={12} />;
   if (name === "self_check") return <ShieldCheck size={12} />;
   if (name === "web_search" || name === "fetch_url") return <Globe size={12} />;
   if (name === "view_image") return <ImageIcon size={12} />;

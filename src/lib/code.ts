@@ -1189,6 +1189,83 @@ ${tree.join("\n")}`;
   }
 }
 
+/* ---------------- auto-compaction ---------------- */
+
+const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+/** Compact the agent's memory when the last prompt filled more than this share of the context. */
+const COMPACT_AT = 0.7;
+
+/** Readable transcript of api messages for the summarizer (long parts cut). */
+function transcript(msgs: ApiMsg[]): string {
+  const cut = (t: string, n: number) => (t.length > n ? t.slice(0, n) + ` …(+${t.length - n} chars)` : t);
+  const text = (c: unknown) =>
+    typeof c === "string" ? c : Array.isArray(c) ? c.map((p: { type?: string; text?: string }) => (p.type === "image_url" ? "[image]" : p.text ?? "")).join(" ") : "";
+  return msgs
+    .map((m) => {
+      if (m.role === "tool") return `TOOL RESULT: ${cut(text(m.content), 700)}`;
+      const calls = (m.tool_calls ?? []).map((tc) => `→ ${tc.function.name}(${cut(tc.function.arguments, 260)})`).join("\n");
+      return `${m.role.toUpperCase()}: ${cut(text(m.content), m.role === "user" ? 2500 : 1200)}${calls ? "\n" + calls : ""}`;
+    })
+    .join("\n\n");
+}
+
+/**
+ * Replace everything before the current step with a short model-written summary, so long agent runs
+ * stay fast and never hit the context limit. Returns the new history, or null when it can't help.
+ */
+async function compactHistory(base: string, api: ApiMsg[], taskIdx: number, signal: AbortSignal, itemId: string): Promise<ApiMsg[] | null> {
+  // keep the current step whole: the last assistant message with tool calls + its tool results
+  let tail = api.length;
+  for (let i = api.length - 1; i > taskIdx; i--) {
+    if (api[i].role === "assistant") {
+      tail = i;
+      break;
+    }
+  }
+  const older = api.slice(0, tail);
+  if (older.length < 4) return null;
+  const task = api[taskIdx];
+  const taskText = typeof task?.content === "string" ? task.content : transcript([task]).replace(/^USER: /, "");
+  const plan = useCode.getState().plan;
+  const changed = [...new Set(useCode.getState().items.flatMap((i) => (i.kind === "tool" && i.diff && i.status === "accepted" ? [i.diff.path] : [])))];
+  const r = await streamCompletion(
+    base,
+    {
+      model: "local",
+      messages: [
+        {
+          role: "system",
+          content:
+            "You compress the working memory of an AI coding agent so it can continue its task with a short context. " +
+            "Write at most 350 words in these sections: GOAL (what the user wants), DONE (what exists now: files with their purpose, features finished, checks that passed), " +
+            "FACTS (names, APIs, ports, commands, decisions the agent must remember), PROBLEMS (open errors or bugs), NEXT (the next concrete steps). " +
+            "Be specific (file paths, function names). No code blocks. Do not invent anything.",
+        },
+        {
+          role: "user",
+          content: `TASK:\n${taskText.slice(0, 3000)}\n\n${plan.length ? `PLAN:\n${plan.map((p, i) => `${p.done ? "[x]" : "[ ]"} ${i + 1}. ${p.text}`).join("\n")}\n\n` : ""}${changed.length ? `FILES CHANGED SO FAR: ${changed.join(", ")}\n\n` : ""}HISTORY:\n${transcript(older.slice(Math.max(0, taskIdx > 0 ? 0 : 1)))}`.slice(0, 60000),
+        },
+      ],
+      temperature: 0.3,
+      max_tokens: 900,
+      chat_template_kwargs: { enable_thinking: false },
+    },
+    signal,
+    () => {},
+  );
+  const summary = r.content.trim();
+  if (summary.length < 80) return null;
+  patchItem(itemId, { output: summary });
+  return [
+    {
+      role: "user",
+      content: `${taskText}\n\n[Progress so far — your earlier steps were compacted into this summary to save memory. Files on disk are up to date; read them again if you need exact code.]\n${summary}`,
+    },
+    ...api.slice(tail),
+  ];
+}
+
 const VERIFY_NUDGE = (browser: boolean) =>
   "Before you finish: you changed files but did not check them yet. Verify your work now: " +
   "run check_project (type check / lint / build)" +
@@ -1289,7 +1366,32 @@ export async function runAgent(userText: string, contextNote?: string[], images:
     // plan upkeep: remind the model to tick finished steps (it tends to forget)
     let sinceTick = 0;
     let planNudged = false;
+    let taskIdx = st.api.length;
     for (let round = 0; round < 100; round++) {
+      // long run? compact older steps into a summary before the memory gets slow or full
+      if (round > 0 && stats.lastIn > nCtx * COMPACT_AT) {
+        const tid = uid();
+        const before = stats.lastIn;
+        pushItem({ kind: "tool", id: tid, name: "compact", args: {}, status: "running", summary: `Memory ${Math.round((before / nCtx) * 100)}% full — summarizing earlier steps…` });
+        try {
+          const next = await compactHistory(base, api, taskIdx, ctrl.signal, tid);
+          if (next) {
+            api.splice(0, api.length, ...next);
+            taskIdx = 0;
+            const est = Math.round((sys.length + JSON.stringify(api).length) / 3.2);
+            stats.lastIn = est;
+            useCode.setState({ taskStats: { ...stats }, api: [...api] });
+            patchItem(tid, { status: "done", summary: `Compacted memory: ${fmtK(before)} → ~${fmtK(est)} tokens` });
+          } else {
+            patchItem(tid, { status: "done", summary: "Memory is full, but there was nothing older to compact" });
+            stats.lastIn = 0;
+          }
+        } catch (e) {
+          if ((e as Error).name === "AbortError") throw e;
+          patchItem(tid, { status: "error", summary: "Could not compact memory — shortening old steps instead", output: String(e) });
+          stats.lastIn = 0;
+        }
+      }
       trimHistory(api, nCtx - Math.round(sys.length / 3.2));
       const aid = uid();
       pushItem({ kind: "assistant", id: aid, text: "", reasoning: "", streaming: true });
