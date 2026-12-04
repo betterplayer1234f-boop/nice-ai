@@ -133,6 +133,7 @@ pub fn engine_start(app: AppHandle, engines: State<Engines>, opts: StartOpts) ->
     }
 
     let host = opts.host.clone().unwrap_or_else(|| "127.0.0.1".into());
+    ensure_port_free(&engines, &server, &host, opts.port)?;
     let mut args: Vec<String> = vec![
         "-m".into(),
         opts.model.clone(),
@@ -344,9 +345,116 @@ pub fn engine_list(engines: State<Engines>) -> Vec<InstanceInfo> {
     engines.0.lock().unwrap().values().map(|i| i.info.clone()).collect()
 }
 
+fn port_free(host: &str, port: u16) -> bool {
+    let h = if host == "0.0.0.0" || host.is_empty() { "0.0.0.0" } else { host };
+    std::net::TcpListener::bind((h, port)).is_ok()
+}
+
+/// llama-server processes started from NiceAI's engine folder that this NiceAI does not manage
+/// (left over from a crash or an update restart).
+fn leftover_engines(engines: &Engines, server: &PathBuf) -> Vec<i32> {
+    let ours: Vec<u32> = engines.0.lock().unwrap().values().map(|i| i.child.id()).collect();
+    let target = std::fs::canonicalize(server).unwrap_or_else(|_| server.clone());
+    let me = std::process::id();
+    let mut out = vec![];
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            if pid == me || ours.contains(&pid) {
+                continue;
+            }
+            // only processes of this user (others' /proc/<pid>/exe can't be read anyway)
+            if let Ok(exe) = std::fs::read_link(e.path().join("exe")) {
+                let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)"));
+                if exe == target {
+                    out.push(pid as i32);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Make sure `port` is free before starting a server on it: stop leftover NiceAI engines, give a
+/// shutting-down one a few seconds, and otherwise explain who is in the way.
+fn ensure_port_free(engines: &Engines, server: &PathBuf, host: &str, port: u16) -> Result<(), String> {
+    if port_free(host, port) {
+        return Ok(());
+    }
+    let left = leftover_engines(engines, server);
+    for pid in &left {
+        unsafe {
+            libc::kill(*pid, libc::SIGTERM);
+        }
+    }
+    // a stopping leftover engine gets a few seconds; anything else only a short grace period
+    let limit = std::time::Duration::from_millis(if left.is_empty() { 1500 } else { 8000 });
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if port_free(host, port) {
+            return Ok(());
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(4) {
+            for pid in &left {
+                unsafe {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    Err(if left.is_empty() {
+        format!("Port {port} is already used by another program, so the model can't start. Close that program, or choose another port in Settings → Local API.")
+    } else {
+        format!("An old NiceAI engine is still holding port {port} and did not stop. Restart your PC, or choose another port in Settings → Local API.")
+    })
+}
+
 pub fn stop_all(engines: &Engines) {
     let mut map = engines.0.lock().unwrap();
     for (_, mut inst) in map.drain() {
         kill_instance(&mut inst);
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    fn hold_port(exe: &std::path::Path, port: u16) -> std::process::Child {
+        let c = Command::new(exe)
+            .args(["-c", &format!("import socket,time; s=socket.socket(); s.bind(('127.0.0.1',{port})); s.listen(); time.sleep(60)")])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        c
+    }
+
+    #[test]
+    fn frees_port_from_leftover_engine_but_not_from_other_programs() {
+        let dir = std::env::temp_dir().join(format!("niceai-porttest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // stand-in for a leftover llama-server: a process whose executable IS <engine dir>/llama-server
+        let fake = dir.join("llama-server");
+        std::fs::copy("/usr/bin/python3", &fake).unwrap();
+        let engines = Engines::default();
+
+        let mut leftover = hold_port(&fake, 18686);
+        assert!(!port_free("127.0.0.1", 18686));
+        let r = ensure_port_free(&engines, &fake, "127.0.0.1", 18686);
+        assert!(r.is_ok(), "leftover engine should be stopped: {r:?}");
+        assert!(leftover.wait().is_ok());
+        println!("OK: leftover engine stopped, port free again");
+
+        // another program on the port must NOT be killed
+        let mut other = hold_port(std::path::Path::new("/usr/bin/python3"), 18687);
+        let t0 = std::time::Instant::now();
+        let r = ensure_port_free(&engines, &fake, "127.0.0.1", 18687);
+        assert!(r.as_ref().unwrap_err().contains("another program"), "{r:?}");
+        assert!(matches!(other.try_wait(), Ok(None)), "other program must still run");
+        println!("OK: other program left alone, message after {:?}: {}", t0.elapsed(), r.unwrap_err());
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

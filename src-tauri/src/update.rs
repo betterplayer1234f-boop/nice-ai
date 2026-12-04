@@ -192,8 +192,21 @@ pub async fn update_install(app: AppHandle) -> Result<String, String> {
     Ok(latest)
 }
 
+/// Restart into the new version. Tauri's restart skips the normal exit handler, so stop the model
+/// engines, servers, browser and terminals here first — otherwise the old engine still holds its
+/// port (and VRAM) when the new NiceAI loads a model.
 #[tauri::command]
-pub fn update_restart(app: AppHandle) {
+pub fn update_restart(
+    app: AppHandle,
+    engines: tauri::State<crate::engine::Engines>,
+    procs: tauri::State<crate::procs::Procs>,
+    browsers: tauri::State<crate::browser::Browsers>,
+    terms: tauri::State<crate::code::Terms>,
+) {
+    crate::engine::stop_all(&engines);
+    crate::procs::stop_all(&procs);
+    crate::browser::stop_all(&browsers);
+    crate::code::close_all(&terms);
     app.restart();
 }
 
