@@ -464,9 +464,11 @@ const WORKFLOW_TOOLS: ToolDef[] = [
   ),
   fn(
     "update_plan",
-    "Write or update your to-do list for this task (shown to the user). Call it at the start of a multi-step task and whenever a step is done. Keep 2-8 short steps.",
-    { steps: { type: "array", items: { type: "object", properties: { text: { type: "string" }, done: { type: "boolean" } }, required: ["text", "done"] } } },
-    ["steps"],
+    "Your to-do list for this task (shown to the user). Start a multi-step task by writing it with steps (2-8 short steps). Then, EVERY time you finish a step, tick it right away with done=[step number] — e.g. done=[2] — without rewriting the list. Use steps again only to change the plan.",
+    {
+      steps: { type: "array", description: "the whole list (to create or change the plan)", items: { type: "object", properties: { text: { type: "string" }, done: { type: "boolean" } }, required: ["text", "done"] } },
+      done: { type: "array", description: "numbers (1-based) of steps that are finished now", items: { type: "integer" } },
+    },
   ),
 ];
 
@@ -845,11 +847,23 @@ async function execTool(root: string, name: string, args: Record<string, unknown
       return hits.slice(0, 200).join("\n") + (hits.length > 200 ? `\n…(${hits.length - 200} more)` : "") || "No files match.";
     }
     case "update_plan": {
-      const steps = (Array.isArray(args.steps) ? args.steps : []).map((x) => ({ text: String((x as PlanStep).text ?? "").slice(0, 140), done: !!(x as PlanStep).done })).filter((x) => x.text);
+      let steps = useCode.getState().plan.map((x) => ({ ...x }));
+      if (Array.isArray(args.steps) && args.steps.length) {
+        steps = args.steps.map((x) => ({ text: String((x as PlanStep).text ?? "").slice(0, 140), done: !!(x as PlanStep).done })).filter((x) => x.text);
+      }
+      const ticks = (Array.isArray(args.done) ? args.done : typeof args.done === "number" ? [args.done] : []).map(Number).filter((n) => Number.isInteger(n));
+      if (!steps.length) throw new Error("There is no plan yet. Write it first with steps=[{text, done:false}, …].");
+      const bad = ticks.filter((n) => n < 1 || n > steps.length);
+      if (bad.length) throw new Error(`Step ${bad.join(", ")} does not exist — the plan has ${steps.length} steps.`);
+      for (const n of ticks) steps[n - 1].done = true;
       useCode.setState({ plan: steps });
       const done = steps.filter((x) => x.done).length;
-      patchItem(itemId, { summary: `Plan: ${done}/${steps.length} done`, output: steps.map((x) => `${x.done ? "✓" : "○"} ${x.text}`).join("\n") });
-      return `Plan saved (${done}/${steps.length} done).`;
+      const next = steps.findIndex((x) => !x.done);
+      patchItem(itemId, {
+        summary: ticks.length && !(Array.isArray(args.steps) && args.steps.length) ? `Done: ${ticks.map((n) => steps[n - 1].text).join(", ")} (${done}/${steps.length})` : `Plan: ${done}/${steps.length} done`,
+        output: steps.map((x, i) => `${x.done ? "✓" : "○"} ${i + 1}. ${x.text}`).join("\n"),
+      });
+      return `Plan: ${done}/${steps.length} done.${next >= 0 ? ` Next: step ${next + 1} "${steps[next].text}".` : " All steps are done."}`;
     }
     case "start_server": {
       const cmd = str("command");
@@ -960,7 +974,7 @@ Project folder: ${root}
 
 How to work:
 - Look before you change: use list_files, find_files, search_code and read_file to understand the code first.
-- Multi-step task? Start with update_plan (2-8 short steps) and tick steps off with update_plan as you finish them.
+- Multi-step task? Start with update_plan (2-8 short steps). The moment a step is finished, tick it: update_plan done=[its number]. The user watches this list.
 - Make small, targeted changes with edit_file / multi_edit (exact old_text, unique). Use create_file only for new files or full rewrites.
 - Keep the existing code style. Don't touch unrelated code.
 - You can see images: use view_image on reference pictures, mockups or screenshots in the project when they matter.
@@ -1272,6 +1286,9 @@ export async function runAgent(userText: string, contextNote?: string[], images:
     let edited = false;
     let verified = false;
     let nudged = false;
+    // plan upkeep: remind the model to tick finished steps (it tends to forget)
+    let sinceTick = 0;
+    let planNudged = false;
     for (let round = 0; round < 100; round++) {
       trimHistory(api, nCtx - Math.round(sys.length / 3.2));
       const aid = uid();
@@ -1371,6 +1388,17 @@ export async function runAgent(userText: string, contextNote?: string[], images:
       }
       if (!r.toolCalls.length) {
         api.push({ role: "assistant", content: r.content });
+        const open = useCode.getState().plan.map((x, i) => (x.done ? 0 : i + 1)).filter(Boolean);
+        if (open.length && !planNudged) {
+          planNudged = true;
+          const tid = uid();
+          pushItem({ kind: "tool", id: tid, name: "self_check", args: {}, status: "done", summary: "Asked the AI to update its plan before finishing" });
+          api.push({
+            role: "user",
+            content: `Before you finish: your plan still has unchecked steps (${open.join(", ")}). Tick every step you actually finished with update_plan done=[…]. For steps you did not do, say so in your summary (or do them now).`,
+          });
+          continue;
+        }
         if (useCode.getState().mode === "agent" && edited && !verified && !nudged) {
           nudged = true;
           const tid = uid();
@@ -1419,6 +1447,17 @@ export async function runAgent(userText: string, contextNote?: string[], images:
             verified = false;
           }
           if (["check_project", "run_command", "browser_open", "browser_screenshot", "start_server"].includes(tc.name)) verified = true;
+          if (tc.name === "update_plan") sinceTick = 0;
+          else if (subDepth === 0 && !/^Error/.test(result)) {
+            sinceTick++;
+            const plan = useCode.getState().plan;
+            const next = plan.findIndex((x) => !x.done);
+            const milestone = ["edit_file", "create_file", "multi_edit", "check_project", "run_command", "browser_open", "start_server", "run_subagent"].includes(tc.name);
+            if (next >= 0 && milestone && sinceTick >= 2) {
+              result += `\n\n[Plan ${plan.filter((x) => x.done).length}/${plan.length}] Current step ${next + 1}: "${plan[next].text}". If it (or an earlier step) is finished now, tick it with update_plan done=[${next + 1}].`;
+              sinceTick = 0;
+            }
+          }
           const cur = useCode.getState().items.find((i) => i.id === tid);
           if (cur && cur.kind === "tool" && cur.status === "running") patchItem(tid, { status: "done" });
         } catch (e) {
