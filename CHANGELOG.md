@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.4] - 2026-12-04
+
+### New
+- **Auto-compaction for the coding agent.** When its memory is 70% full, the agent writes a short summary of what it did (goal, files, facts, open problems, next steps) and continues from that — long tasks stay fast and never run out of memory. You see "Compacted memory: 46k → 4k tokens" in the run and can open the summary.
+
+### Improved
+- **Qwen4 now gets 64k context by default** (was 32k). Measured: same speed as 32k on Fast and Quality, because Qwen4's memory cache is tiny (~0.4 GB). Models with expensive context stay at 32k; your own per-model setting is kept.
+
 ## [1.1.3] - 2026-12-04
 
 ### Fixed
