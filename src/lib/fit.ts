@@ -141,10 +141,16 @@ export function autoTune(
   //   the model almost fully on the GPU (IQ2_XXS) it was 6-9% slower too.
   const moe = !!meta?.expert_count;
   const inRam = size - vramTotal;
-  // Context: 64k when its memory cache stays small (hybrid-attention models like Qwen4: ~0.4 GB at q4_0).
-  // Measured 2026-12-04 on Qwen4 Fast/Quality: 64k ≈ same speed as 32k; 128k ≈ 10% slower → 64k default.
+  // Context: as big as stays cheap. Hybrid-attention models like Qwen4 need only ~0.8 GB of cache at 128k (q4_0).
+  // Measured 2026-12-05 on Qwen4 Fast (idle PC): 128k ≈ 64k speed (−2% writing, −5% prompt reading);
+  // 256k ≈ −12% → 128k default. A smaller -ub to save VRAM cost a third of prompt speed, so it stays default.
   const maxCtx = meta?.context_length || 32768;
-  const ctx = maxCtx >= 65536 && kvBytes(meta, 65536, "q4_0", "q4_0", size) < 0.6e9 ? 65536 : Math.min(32768, maxCtx);
+  const ctx =
+    maxCtx >= 131072 && kvBytes(meta, 131072, "q4_0", "q4_0", size) < 1.0e9
+      ? 131072
+      : maxCtx >= 65536 && kvBytes(meta, 65536, "q4_0", "q4_0", size) < 0.6e9
+        ? 65536
+        : Math.min(32768, maxCtx);
   return {
     ctx,
     draft: heavySpill && meta?.nextn_layers ? 1 : 0,

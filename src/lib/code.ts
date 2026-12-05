@@ -458,8 +458,13 @@ const EDIT_TOOLS: ToolDef[] = [
     type: "function",
     function: {
       name: "create_file",
-      description: "Create a new file, or completely replace an existing file, with the given content. The user reviews the change.",
-      parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
+      description:
+        "Create a NEW file with the given content. To change a file that already exists, use edit_file / multi_edit. Replacing a whole existing file needs overwrite=true (and reading it first). The user reviews the change.",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" }, content: { type: "string" }, overwrite: { type: "boolean", description: "replace an existing file completely" } },
+        required: ["path", "content"],
+      },
     },
   },
 ];
@@ -829,6 +834,8 @@ function globRe(glob: string): RegExp {
 
 /** What the agent last saw of each file (read or written) — to refuse edits on files changed behind its back. */
 const seen = new Map<string, string>();
+/** Files read since the history was last tidied/compacted (their content is still in the model's memory). */
+const readSince = new Set<string>();
 /** The user message of the running task: its checkpoint collects file contents before the first change. */
 let turnId: string | null = null;
 
@@ -912,6 +919,7 @@ async function execTool(root: string, name: string, args: Record<string, unknown
       const p = str("path");
       const text = await fsApi.read(root, p);
       seen.set(p, text);
+      readSince.add(p);
       const all = text.split("\n");
       const s = Math.max(1, Number(args.start_line) || 1);
       const e = Math.min(all.length, Number(args.end_line) || s + 499);
@@ -986,6 +994,17 @@ async function execTool(root: string, name: string, args: Record<string, unknown
         } else after = applyEdit(before, str("old_text"), realText(str("new_text"), "new_text"));
       } else {
         after = realText(str("content"), "content");
+        if (exists) {
+          if (after === before) {
+            patchItem(itemId, { summary: `${p} is already up to date` });
+            return `${p} already exists with exactly this content — nothing to do. Continue with the next step.`;
+          }
+          // the agent forgot (e.g. after compacting) that it already wrote this file: don't let it rewrite blindly
+          if (!args.overwrite && !readSince.has(p))
+            throw new Error(
+              `${p} already exists (${before.split("\n").length} lines) — it was written earlier. Do NOT recreate it. To change it: read_file it, then use edit_file / multi_edit for the parts that must change. Only if the whole file really must be replaced, read it first and call create_file with overwrite=true.`,
+            );
+        }
       }
       return reviewAndWrite(root, itemId, p, before, after, exists);
     }
@@ -1328,7 +1347,8 @@ function shrinkOldToolArgs(api: ApiMsg[]) {
 function trimHistory(api: ApiMsg[], nCtx: number) {
   shrinkOldToolArgs(api);
   // rough budget: ~3.2 chars per token, keep 25% for the answer
-  const budget = nCtx * 3.2 * 0.75;
+  // last-resort safety net only: tidy (50%) and summarize (85%) normally keep the history smaller
+  const budget = nCtx * 3.2 * 0.92;
   const contentSize = (c: unknown): number =>
     Array.isArray(c) ? c.reduce((a: number, p: { type?: string; text?: string }) => a + (p.type === "image_url" ? 3500 : (p.text ?? "").length), 0) : JSON.stringify(c ?? "").length;
   const size = () => api.reduce((a, m) => a + contentSize(m.content) + JSON.stringify(m.tool_calls ?? "").length + (m.reasoning_content?.length ?? 0), 0);
@@ -1465,7 +1485,49 @@ ${tree.join("\n")}`;
 const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 /** Compact the agent's memory when the last prompt filled more than this share of the context. */
-const COMPACT_AT = 0.7;
+const COMPACT_AT = 0.85;
+/** Above this share, first tidy the history (no model call, nothing important lost). */
+const TIDY_AT = 0.5;
+
+/**
+ * Lossless-ish clean-up in ONE go (so llama.cpp's prompt cache is invalidated once, not every step):
+ * thinking of all but the last 2 steps, and old file reads / long outputs become one-line notes.
+ * Returns the number of messages it shortened.
+ */
+function tidyHistory(api: ApiMsg[]): number {
+  let n = 0;
+  const assistants = api.map((m, i) => (m.role === "assistant" && m.reasoning_content ? i : -1)).filter((i) => i >= 0);
+  for (const i of assistants.slice(0, -2)) {
+    delete api[i].reasoning_content;
+    n++;
+  }
+  // which tool produced each result
+  const calls = new Map<string, { name: string; args: string }>();
+  for (const m of api) for (const tc of m.tool_calls ?? []) calls.set(tc.id, { name: tc.function.name, args: tc.function.arguments });
+  const toolIdx = api.map((m, i) => (m.role === "tool" ? i : -1)).filter((i) => i >= 0);
+  for (const i of toolIdx.slice(0, -4)) {
+    const m = api[i];
+    if (typeof m.content !== "string" || m.content.length < 600) continue;
+    const c = calls.get(m.tool_call_id ?? "");
+    let a: Record<string, unknown> = {};
+    try {
+      a = JSON.parse(c?.args || "{}");
+    } catch {
+      /* keep empty */
+    }
+    if (c?.name === "read_file") {
+      const lines = m.content.split("\n").filter((l) => /^ *\d+ {2}/.test(l));
+      const first = lines[0]?.trim().split(/\s+/)[0] ?? "1";
+      const last = lines[lines.length - 1]?.trim().split(/\s+/)[0] ?? "?";
+      m.content = `[read earlier: ${a.path} lines ${first}–${last} — removed from memory; read_file it again if you need the exact text]`;
+      readSince.delete(String(a.path));
+    } else {
+      m.content = m.content.slice(0, 300) + `\n…[rest of this ${c?.name ?? "tool"} output removed from memory]`;
+    }
+    n++;
+  }
+  return n;
+}
 
 /** Tokens to keep free for the next answer: the thinking budget plus room for the reply / file contents. */
 function answerRoom(): number {
@@ -1528,7 +1590,7 @@ async function compactHistory(base: string, api: ApiMsg[], taskIdx: number, sign
           content:
             "You compress the working memory of an AI coding agent so it can continue its task with a short context. " +
             "Write at most 350 words in these sections: GOAL (what the user wants), DONE (what exists now: files with their purpose, features finished, checks that passed), " +
-            "FACTS (names, APIs, ports, commands, decisions the agent must remember), PROBLEMS (open errors or bugs), NEXT (the next concrete steps). " +
+            "FACTS (names, APIs, ports, commands, decisions the agent must remember), PROBLEMS (open errors or bugs), NEXT (only work that is NOT done yet — never list a file that already exists as something to create). " +
             "Be specific (file paths, function names). No code blocks. Do not invent anything.",
         },
         {
@@ -1545,11 +1607,24 @@ async function compactHistory(base: string, api: ApiMsg[], taskIdx: number, sign
   );
   const summary = r.content.trim();
   if (summary.length < 80) return null;
-  patchItem(itemId, { output: summary });
+  // facts from disk, not from memory: every file this session wrote, with its real size
+  const root = useCode.getState().root!;
+  const onDisk: string[] = [];
+  for (const f of changed.slice(0, 60)) {
+    const t = await fsApi.read(root, f).catch(() => null);
+    if (t !== null) onDisk.push(`- ${f} (${t.split("\n").length} lines)`);
+  }
+  readSince.clear();
+  patchItem(itemId, { output: summary + (onDisk.length ? `\n\nFILES ON DISK:\n${onDisk.join("\n")}` : "") });
   return [
     {
       role: "user",
-      content: `${taskText}\n\n[Progress so far — your earlier steps were compacted into this summary to save memory. Files on disk are up to date; read them again if you need exact code.]\n${summary}`,
+      content:
+        `${taskText}\n\n[Progress so far — your earlier steps were compacted into this summary to save memory.]\n${summary}` +
+        (onDisk.length
+          ? `\n\nFILES THAT ALREADY EXIST (written in this session, complete and saved — do NOT recreate them; to change one, read_file it and use edit_file):\n${onDisk.join("\n")}`
+          : "") +
+        "\n\nContinue with the NEXT steps only. Never redo work listed as done.",
     },
     ...api.slice(tail),
   ];
@@ -1703,6 +1778,7 @@ export async function runAgent(userText: string, contextNote?: string[], images:
       return false;
     };
     let lengthRetried = false;
+    let tidiedTo = 0;
     for (let round = 0; round < 100; round++) {
       // plan approved mid-task → agent mode: new instructions and tools
       if (useCode.getState().mode !== sysMode) {
@@ -1715,7 +1791,18 @@ export async function runAgent(userText: string, contextNote?: string[], images:
       // long run? compact older steps into a summary before the memory gets slow or full
       // compact before the memory gets too full for the next answer (thinking + reply + file contents)
       const used = stats.lastIn || estimateTokens(api, sys);
-      if ((round > 0 || taskIdx > 0) && (used > nCtx * COMPACT_AT || used + answerRoom() > nCtx)) await compactNow2(used);
+      // tidy only after the history grew by 15% of the context since the last tidy-up (keeps the prompt cache warm)
+      if ((round > 0 || taskIdx > 0) && used > nCtx * TIDY_AT && used > tidiedTo + nCtx * 0.15 && used < nCtx * COMPACT_AT && used + answerRoom() <= nCtx) {
+        const n = tidyHistory(api);
+        const est = estimateTokens(api, sys);
+        tidiedTo = n ? est : used;
+        if (n) {
+          stats.lastIn = est;
+          pushItem({ kind: "tool", id: uid(), name: "compact", args: {}, status: "done", summary: `Tidied memory: ${fmtK(used)} → ~${fmtK(est)} tokens (old thinking and file reads)` });
+        }
+      }
+      const used2 = stats.lastIn || estimateTokens(api, sys);
+      if ((round > 0 || taskIdx > 0) && (used2 > nCtx * COMPACT_AT || used2 + answerRoom() > nCtx)) await compactNow2(used2);
       trimHistory(api, nCtx - Math.round(sys.length / 3.2));
       const aid = uid();
       pushItem({ kind: "assistant", id: aid, text: "", reasoning: "", streaming: true });
