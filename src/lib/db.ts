@@ -124,7 +124,9 @@ export interface Chunk {
 }
 
 export interface CodeSession {
-  id: string; // project root
+  id: string; // session id (older versions: the project root)
+  root?: string;
+  title?: string;
   items: unknown[];
   api: unknown[];
   updatedAt: number;
@@ -179,6 +181,8 @@ class NiceDB extends Dexie {
     });
     this.version(2).stores({ codeSessions: "id, updatedAt" });
     this.version(3).stores({ creations: "id, createdAt, kind" });
+    // several Code sessions per project
+    this.version(4).stores({ codeSessions: "id, updatedAt, root" });
   }
 }
 

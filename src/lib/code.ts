@@ -9,6 +9,10 @@ import type { ToolDef } from "./tools";
 import { imageToDataUrl } from "./files";
 import { PC_TOOLS, isPcTool, pcSystemPrompt, runPcTool } from "./pc";
 import { WEB_TOOLS, runTool } from "./tools";
+import {
+  BUILTIN_COMMANDS, MEMORY_FILE, addMemoryNote, allowCommand, customCommandText, dangerOf, isAllowed, mentionedPaths, notify, projectMemory,
+  rememberPrompt, syntaxCheck,
+} from "./harness";
 import { browserClose, browserStatus, click as browserClick, evalJs, isLocalUrl, openPage, browserLogs, readText, screenshot, typeText } from "./browser";
 
 /* ---------------- backend wrappers ---------------- */
@@ -60,7 +64,21 @@ export interface Selection {
 }
 
 export type Item =
-  | { kind: "user"; id: string; text: string; context?: string[]; images?: string[] }
+  | {
+      kind: "user";
+      id: string;
+      text: string;
+      context?: string[];
+      images?: string[];
+      /** length of the model history before this message (for "rewind chat") */
+      apiIndex?: number;
+      /** file contents before this task changed them (null = file did not exist) — for Rewind */
+      checkpoint?: Record<string, string | null>;
+      /** sent while the agent was working */
+      queued?: boolean;
+    }
+  | { kind: "question"; id: string; question: string; options: { label: string; description?: string }[]; multi?: boolean; status: "pending" | "answered" | "skipped"; answer?: string }
+  | { kind: "planreview"; id: string; plan: string; status: "pending" | "approved" | "rejected"; feedback?: string }
   | {
       kind: "assistant";
       id: string;
@@ -87,6 +105,10 @@ export type Item =
       ask?: string;
       /** step done by a subagent (shown indented under its card) */
       sub?: boolean;
+      /** why this command is dangerous (always asks, shown in red) */
+      danger?: string;
+      /** offer "Always allow" for this command */
+      allowable?: boolean;
       exitCode?: number | null;
     }
   | { kind: "stats"; id: string; stats: TaskStats };
@@ -123,8 +145,15 @@ interface CodeState {
   active: string | null;
   pinned: string[];
   selection: Selection | null;
-  mode: "ask" | "agent";
-  autoAccept: boolean;
+  mode: "ask" | "plan" | "agent";
+  /** ask = every edit and command asks; edits = file edits apply directly; auto = edits + commands (dangerous ones still ask) */
+  perm: "ask" | "edits" | "auto";
+  /** messages typed while the agent works; delivered at its next step */
+  queue: string[];
+  sessionId: string;
+  sessionTitle: string;
+  /** project memory files loaded for this session (NICEAI.md, CLAUDE.md …) */
+  memoryFiles: string[];
   pcAccess: boolean;
   thinking: boolean;
   items: Item[];
@@ -147,7 +176,11 @@ export const useCode = create<CodeState>((set) => ({
   pinned: [],
   selection: null,
   mode: "agent",
-  autoAccept: false,
+  perm: "ask",
+  queue: [],
+  sessionId: uid(),
+  sessionTitle: "",
+  memoryFiles: [],
   pcAccess: false,
   thinking: true,
   items: [],
@@ -165,53 +198,104 @@ const LS_KEY = "niceai-code";
 export function loadCodePrefs() {
   try {
     const p = JSON.parse(localStorage.getItem(LS_KEY) ?? "{}");
-    return { root: p.root ?? null, recent: (p.recent ?? []) as string[], mode: p.mode ?? "agent", thinking: p.thinking ?? true, autoAccept: false };
+    return { root: p.root ?? null, recent: (p.recent ?? []) as string[], mode: p.mode ?? "agent", thinking: p.thinking ?? true, perm: (p.perm ?? "ask") as "ask" | "edits" | "auto" };
   } catch {
-    return { root: null, recent: [] as string[], mode: "agent" as const, thinking: true, autoAccept: false };
+    return { root: null, recent: [] as string[], mode: "agent" as const, thinking: true, perm: "ask" as const };
   }
 }
-export function saveCodePrefs(p: { root?: string | null; recent?: string[]; mode?: string; thinking?: boolean }) {
+export function saveCodePrefs(p: { root?: string | null; recent?: string[]; mode?: string; thinking?: boolean; perm?: string }) {
   const cur = loadCodePrefs();
   localStorage.setItem(LS_KEY, JSON.stringify({ ...cur, ...p }));
 }
 
-/* ---------------- sessions (persisted per project) ---------------- */
+/* ---------------- sessions (several per project) ---------------- */
+
+const sessionTitleOf = (items: Item[]) => {
+  const u = items.find((i) => i.kind === "user") as Extract<Item, { kind: "user" }> | undefined;
+  return u ? u.text.replace(/\s+/g, " ").slice(0, 60) : "";
+};
 
 let saveTimer: ReturnType<typeof setTimeout> | 0 = 0;
 function persistSession() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = 0;
-    const { root, items, api } = useCode.getState();
-    if (!root) return;
-    db.codeSessions.put({ id: root, items: items.map((i) => ({ ...i, streaming: false })), api, updatedAt: Date.now() }).catch(() => {});
+    const { root, items, api, sessionId, sessionTitle } = useCode.getState();
+    if (!root || !items.length) return;
+    const title = sessionTitle || sessionTitleOf(items);
+    db.codeSessions.put({ id: sessionId, root, title, items: items.map((i) => ({ ...i, streaming: false })), api, updatedAt: Date.now() }).catch(() => {});
   }, 600);
+}
+
+export interface SessionInfo {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messages: number;
+}
+
+/** Sessions of a project, newest first. Moves the single session of older NiceAI versions over. */
+export async function listSessions(root: string): Promise<SessionInfo[]> {
+  const legacy = await db.codeSessions.get(root).catch(() => undefined);
+  if (legacy && !legacy.root) {
+    await db.codeSessions.put({ ...legacy, id: uid(), root, title: sessionTitleOf(legacy.items as Item[]) || "Earlier session" });
+    await db.codeSessions.delete(root);
+  }
+  const rows = await db.codeSessions.where("root").equals(root).toArray().catch(() => []);
+  return rows
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map((r) => ({ id: r.id, title: r.title || sessionTitleOf(r.items as Item[]) || "Untitled", updatedAt: r.updatedAt, messages: (r.items as Item[]).filter((i) => i.kind === "user").length }));
+}
+
+export async function openSession(id: string) {
+  const st = useCode.getState();
+  if (st.running) stopAgent();
+  const sess = await db.codeSessions.get(id).catch(() => undefined);
+  useCode.setState({ sessionId: id, sessionTitle: sess?.title ?? "", items: (sess?.items as Item[]) ?? [], api: (sess?.api as ApiMsg[]) ?? [], plan: [], taskStats: null, queue: [] });
+}
+
+export async function renameSession(id: string, title: string) {
+  await db.codeSessions.update(id, { title: title.trim().slice(0, 80) });
+  if (useCode.getState().sessionId === id) useCode.setState({ sessionTitle: title.trim().slice(0, 80) });
+}
+
+export async function deleteSession(id: string) {
+  await db.codeSessions.delete(id);
+  if (useCode.getState().sessionId === id) newSession();
 }
 
 export async function openProject(root: string) {
   const st = useCode.getState();
   if (st.running) stopAgent();
-  const sess = await db.codeSessions.get(root).catch(() => undefined);
   const prefs = loadCodePrefs();
   const recent = [root, ...prefs.recent.filter((r) => r !== root)].slice(0, 8);
   saveCodePrefs({ root, recent });
-  useCode.setState({
-    root,
-    tabs: [],
-    active: null,
-    pinned: [],
-    selection: null,
-    items: (sess?.items as Item[]) ?? [],
-    api: (sess?.api as ApiMsg[]) ?? [],
-    gitTick: Date.now(),
-    treeTick: Date.now(),
-  });
+  useCode.setState({ root, tabs: [], active: null, pinned: [], selection: null, gitTick: Date.now(), treeTick: Date.now(), perm: prefs.perm });
+  const last = (await listSessions(root))[0];
+  if (last) await openSession(last.id);
+  else useCode.setState({ sessionId: uid(), sessionTitle: "", items: [], api: [], plan: [], taskStats: null, queue: [] });
+  projectMemory(root).then((m) => useCode.setState({ memoryFiles: m.files }));
 }
 
 export function newSession() {
   if (useCode.getState().running) stopAgent();
-  useCode.setState({ items: [], api: [], plan: [], taskStats: null });
-  persistSession();
+  seen.clear();
+  useCode.setState({ sessionId: uid(), sessionTitle: "", items: [], api: [], plan: [], taskStats: null, queue: [] });
+}
+
+/** The session as a Markdown document. */
+export function sessionMarkdown(): string {
+  const { items, root, sessionTitle } = useCode.getState();
+  const out = [`# ${sessionTitle || sessionTitleOf(items) || "NiceAI session"}`, "", `Project: \`${root}\` · exported ${new Date().toLocaleString()}`, ""];
+  for (const it of items) {
+    if (it.kind === "user") out.push(`## 🧑 You`, "", it.text, "");
+    else if (it.kind === "assistant" && it.text) out.push(`## ✨ NiceAI`, "", it.text, "");
+    else if (it.kind === "tool") out.push(`- \`${it.name}\` ${it.summary}${it.diff ? ` (${it.status})` : ""}`);
+    else if (it.kind === "question") out.push(`> **Question:** ${it.question}  \n> **Answer:** ${it.answer ?? "—"}`, "");
+    else if (it.kind === "planreview") out.push(`### Plan (${it.status})`, "", it.plan, "");
+    else if (it.kind === "stats") out.push("", `_${it.stats.steps} steps · ${(it.stats.inTok + it.stats.outTok).toLocaleString()} tokens · ≈ $${it.stats.cost.toFixed(3)} as API_`, "");
+  }
+  return out.join("\n");
 }
 
 /* ---------------- tabs ---------------- */
@@ -337,8 +421,13 @@ const READ_TOOLS: ToolDef[] = [
     type: "function",
     function: {
       name: "search_code",
-      description: "Search all project files for a text or regex. Returns file:line: text.",
-      parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+      description:
+        "Search project files (ripgrep). query is a regex (set literal=true for plain text). glob limits files, e.g. '*.ts' or 'src/**/*.py'. context=N shows N lines around each hit. Returns file:line: text.",
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string" }, glob: { type: "string" }, context: { type: "integer" }, literal: { type: "boolean" }, ignore_case: { type: "boolean" } },
+        required: ["query"],
+      },
     },
   },
   {
@@ -360,7 +449,7 @@ const EDIT_TOOLS: ToolDef[] = [
         "Replace an exact piece of text in a file. old_text must match the file exactly (including indentation) and appear exactly once — include a few surrounding lines to make it unique. The user reviews the change.",
       parameters: {
         type: "object",
-        properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } },
+        properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" }, replace_all: { type: "boolean", description: "replace every occurrence (e.g. renaming)" } },
         required: ["path", "old_text", "new_text"],
       },
     },
@@ -472,6 +561,37 @@ const WORKFLOW_TOOLS: ToolDef[] = [
   ),
 ];
 
+/** Talk to the user instead of guessing. */
+const ASK_TOOL = fn(
+  "ask_user",
+  "Ask the user a question and wait for the answer. Use it when the request is ambiguous or a real decision is theirs (which approach, which library, what it should look like) — instead of guessing. Give 2-4 short options; the user can also type their own answer. Don't ask about things you can find out yourself by reading the code.",
+  {
+    question: { type: "string" },
+    options: { type: "array", items: { type: "object", properties: { label: { type: "string" }, description: { type: "string" } }, required: ["label"] } },
+    multi_select: { type: "boolean", description: "the user may pick several options" },
+  },
+  ["question", "options"],
+);
+
+/** Plan mode: present the plan for approval. */
+const EXIT_PLAN_TOOL = fn(
+  "exit_plan_mode",
+  "You are in plan mode. When your research is done, call this with your plan (markdown: goal, files to change and how, steps, how you will verify). The user approves it (you then switch to agent mode and implement it) or sends feedback to plan again.",
+  { plan: { type: "string" } },
+  ["plan"],
+);
+
+const GIT_TOOLS: ToolDef[] = [
+  fn("git_status", "Current branch, changed/untracked files and the last commits."),
+  fn("git_log", "Recent commits (one line each). path limits it to one file.", { count: { type: "integer" }, path: { type: "string" } }),
+  fn(
+    "git_commit",
+    "Commit changes. files: paths to stage (default: all changes). message: a good commit message (summary line ≤ 72 chars, optional body). The user approves it.",
+    { message: { type: "string" }, files: { type: "array", items: { type: "string" } } },
+    ["message"],
+  ),
+];
+
 const SUBAGENT_TOOL = fn(
   "run_subagent",
   "Give a self-contained sub-task to a helper agent that has its own fresh memory and returns a short report. ONLY use this when the user explicitly asked for a subagent/helper. kind=research: it only reads (code, browser, web) and reports findings. kind=worker: it may also edit files and run checks (the user still reviews). Write the task so it can be done without your conversation: name files, goals and what to report back.",
@@ -480,30 +600,61 @@ const SUBAGENT_TOOL = fn(
 );
 
 /* approvals */
-const waiting = new Map<string, (r: { ok: boolean }) => void>();
+const waiting = new Map<string, (r: { ok: boolean; always?: boolean }) => void>();
 
-/** Ask the user before something runs (unless Auto-accept is on). Returns true when allowed. */
-async function approve(itemId: string, command: string, ask: string, summary?: string): Promise<boolean> {
-  if (useCode.getState().autoAccept) {
+/**
+ * Ask the user before a command / server / internet page. Skipped in Auto mode and for commands the
+ * user marked "Always allow" — but dangerous commands ALWAYS ask. Returns true when allowed.
+ */
+async function approve(itemId: string, command: string, ask: string, summary?: string, isCommand = false): Promise<boolean> {
+  const st = useCode.getState();
+  const danger = isCommand ? dangerOf(command) : null;
+  const free = !danger && (st.perm === "auto" || (isCommand && !!st.root && isAllowed(st.root, command)));
+  if (free) {
     patchItem(itemId, { command, ask, summary: summary ?? command, status: "running" });
     return true;
   }
-  patchItem(itemId, { command, ask, summary: summary ?? command, status: "pending" });
+  patchItem(itemId, { command, ask, summary: summary ?? command, status: "pending", danger: danger ?? undefined, allowable: isCommand && !danger });
+  needsYou("NiceAI needs your OK", `${ask}: ${command}`);
   const d = await awaitDecision(itemId);
   if (!d.ok) {
     patchItem(itemId, { status: "skipped" });
     return false;
   }
+  if (d.always && isCommand && st.root) {
+    const p = allowCommand(st.root, command);
+    patchItem(itemId, { summary: `${summary ?? command}  ·  always allowed: ${p} …` });
+  }
   patchItem(itemId, { status: "running" });
   return true;
 }
-export function decide(itemId: string, ok: boolean) {
-  waiting.get(itemId)?.({ ok });
+
+/** Ping the user when NiceAI is in the background and something waits for them. */
+function needsYou(title: string, body: string) {
+  notify(title, body);
+}
+
+export function decide(itemId: string, ok: boolean, always = false) {
+  waiting.get(itemId)?.({ ok, always });
   waiting.delete(itemId);
 }
-function awaitDecision(itemId: string): Promise<{ ok: boolean }> {
+function awaitDecision(itemId: string): Promise<{ ok: boolean; always?: boolean }> {
   return new Promise((resolve) => waiting.set(itemId, resolve));
 }
+
+/* questions (ask_user) and plan approval (exit_plan_mode) */
+const answers = new Map<string, (r: { answer: string | null; approve?: boolean }) => void>();
+/** The user answered an ask_user question (null = skipped). */
+export function answerQuestion(itemId: string, answer: string | null) {
+  answers.get(itemId)?.({ answer });
+  answers.delete(itemId);
+}
+/** The user approved the plan, or sent it back with feedback. */
+export function reviewPlan(itemId: string, approve: boolean, feedback = "") {
+  answers.get(itemId)?.({ answer: feedback, approve });
+  answers.delete(itemId);
+}
+const awaitAnswer = (itemId: string) => new Promise<{ answer: string | null; approve?: boolean }>((r) => answers.set(itemId, r));
 
 function patchItem(id: string, p: Partial<Item>) {
   useCode.setState((s) => ({ items: s.items.map((i) => (i.id === id ? ({ ...i, ...p } as Item) : i)) }));
@@ -676,26 +827,51 @@ function globRe(glob: string): RegExp {
   return new RegExp("^" + re + "$", "i");
 }
 
-/** Show the diff, wait for the user (or Auto-accept), write the file. Shared by edit_file/create_file/multi_edit. */
+/** What the agent last saw of each file (read or written) — to refuse edits on files changed behind its back. */
+const seen = new Map<string, string>();
+/** The user message of the running task: its checkpoint collects file contents before the first change. */
+let turnId: string | null = null;
+
+function checkpointFile(path: string, before: string | null) {
+  if (!turnId) return;
+  const it = useCode.getState().items.find((i) => i.id === turnId);
+  if (!it || it.kind !== "user") return;
+  if (it.checkpoint && path in it.checkpoint) return;
+  patchItem(turnId, { checkpoint: { ...(it.checkpoint ?? {}), [path]: before } } as Partial<Item>);
+}
+
+/** Refuse to edit a file that changed on disk since the agent last read or wrote it. */
+function staleCheck(path: string, current: string) {
+  const last = seen.get(path);
+  if (last !== undefined && last !== current)
+    throw new Error(`${path} changed on disk since you last read it (the user or another program edited it). Read it again with read_file, then redo your edit on the current text.`);
+}
+
+/** Show the diff, wait for the user (unless the permission mode allows edits), write the file. Shared by edit_file/create_file/multi_edit. */
 async function reviewAndWrite(root: string, itemId: string, p: string, before: string, after: string, exists: boolean, label?: string): Promise<string> {
   const st = useCode.getState();
+  const auto = st.perm !== "ask";
   patchItem(itemId, {
     summary: label ?? `${exists ? "Edit" : "Create"} ${p}`,
     diff: { path: p, before, after, isNew: !exists },
-    status: st.autoAccept ? "accepted" : "pending",
+    status: auto ? "accepted" : "pending",
   });
-  if (!st.autoAccept) {
+  if (!auto) {
+    needsYou("NiceAI wants to change a file", `${exists ? "Edit" : "Create"} ${p}`);
     const d = await awaitDecision(itemId);
     if (!d.ok) {
       patchItem(itemId, { status: "rejected" });
-      return "The user REJECTED this change. Do not apply it. Ask what they want instead, or try a different approach.";
+      return "The user REJECTED this change. Do not apply it. Ask what they want instead (ask_user), or try a different approach.";
     }
     patchItem(itemId, { status: "accepted" });
   }
+  checkpointFile(p, exists ? before : null);
   await fsApi.write(root, p, after);
+  seen.set(p, after);
   reloadIfOpen(p);
   useCode.setState({ gitTick: Date.now(), treeTick: exists ? useCode.getState().treeTick : Date.now() });
-  return `${exists ? "Edited" : "Created"} ${p} successfully.`;
+  const syntax = await syntaxCheck(root, p, after).catch(() => "");
+  return `${exists ? "Edited" : "Created"} ${p} successfully.${syntax ? "\n\n" + syntax : ""}`;
 }
 
 /** Text the agent gets back after a browser action: where it is now + any new errors. */
@@ -735,6 +911,7 @@ async function execTool(root: string, name: string, args: Record<string, unknown
     case "read_file": {
       const p = str("path");
       const text = await fsApi.read(root, p);
+      seen.set(p, text);
       const all = text.split("\n");
       const s = Math.max(1, Number(args.start_line) || 1);
       const e = Math.min(all.length, Number(args.end_line) || s + 499);
@@ -746,9 +923,26 @@ async function execTool(root: string, name: string, args: Record<string, unknown
     }
     case "search_code": {
       const q = str("query");
-      const hits = await fsApi.search(root, q, 60);
-      patchItem(itemId, { summary: `Searched "${q}" (${hits.length} hits)` });
-      return hits.map((h) => `${h.path}:${h.line}: ${h.text}`).join("\n") || "No matches.";
+      const a = ["-n", "--no-heading", "--color=never", "-m", "30", "--max-columns", "220", "--max-columns-preview"];
+      if (args.literal) a.push("-F");
+      if (args.ignore_case) a.push("-i");
+      else a.push("-S");
+      const ctxN = Math.min(8, Math.max(0, Number(args.context) || 0));
+      if (ctxN) a.push("-C", String(ctxN));
+      if (str("glob")) a.push("-g", str("glob"));
+      a.push("--", q, ".");
+      const r = await fsApi.prog(root, "rg", a, 30).catch(() => null);
+      if (!r || (r.code !== 0 && r.code !== 1)) {
+        // no ripgrep (or a bad regex): simple search
+        const hits = await fsApi.search(root, q, 60);
+        patchItem(itemId, { summary: `Searched "${q}" (${hits.length} hits)` });
+        return (r && r.code === 2 ? `(regex error: ${r.output.trim().slice(0, 200)} — plain search used)\n` : "") + (hits.map((h) => `${h.path}:${h.line}: ${h.text}`).join("\n") || "No matches.");
+      }
+      const lines = r.output.split("\n").filter(Boolean).map((l) => l.replace(/^\.\//, ""));
+      const hits = lines.filter((l) => /^[^:]+:\d+:/.test(l)).length;
+      patchItem(itemId, { summary: `Searched "${q}"${args.glob ? ` in ${str("glob")}` : ""} (${hits} hits)` });
+      const out = lines.join("\n");
+      return (out.length > 14000 ? out.slice(0, 14000) + "\n…(more hits — narrow the search with glob)" : out) || "No matches.";
     }
     case "view_image": {
       const p = str("path");
@@ -783,7 +977,13 @@ async function execTool(root: string, name: string, args: Record<string, unknown
       let after: string;
       if (name === "edit_file") {
         if (!exists) throw new Error(`${p} does not exist. Use create_file for new files.`);
-        after = applyEdit(before, str("old_text"), realText(str("new_text"), "new_text"));
+        staleCheck(p, before);
+        if (args.replace_all) {
+          const o = str("old_text");
+          const n = before.split(o).length - 1;
+          if (!o || !n) throw new Error("old_text was not found in the file.");
+          after = before.split(o).join(realText(str("new_text"), "new_text"));
+        } else after = applyEdit(before, str("old_text"), realText(str("new_text"), "new_text"));
       } else {
         after = realText(str("content"), "content");
       }
@@ -795,6 +995,7 @@ async function execTool(root: string, name: string, args: Record<string, unknown
       const edits = Array.isArray(args.edits) ? (args.edits as { old_text?: string; new_text?: string }[]) : [];
       if (!edits.length) throw new Error("edits is empty.");
       const before = await fsApi.read(root, p);
+      staleCheck(p, before);
       let after = before;
       edits.forEach((e, i) => {
         try {
@@ -807,7 +1008,7 @@ async function execTool(root: string, name: string, args: Record<string, unknown
     }
     case "run_command": {
       const cmd = str("command");
-      if (!(await approve(itemId, cmd, "Run"))) return "The user did NOT allow this command. Don't run it again; continue without it or ask the user.";
+      if (!(await approve(itemId, cmd, "Run", undefined, true))) return "The user did NOT allow this command. Don't run it again; continue without it or ask the user.";
       const r = await fsApi.shell(root, cmd, Number(args.timeout_seconds) || 180);
       const out = tail(stripAnsi(r.output), 8000);
       patchItem(itemId, { output: out, exitCode: r.code });
@@ -822,7 +1023,7 @@ async function execTool(root: string, name: string, args: Record<string, unknown
       }
       const cmd = checks.map((c) => `echo "### ${c.label}"; ${c.cmd}; echo "### exit $?"`).join("; ");
       const shown = checks.map((c) => c.cmd).join("  &&  ");
-      if (!(await approve(itemId, shown, "Run", `Check project: ${checks.map((c) => c.label).join(", ")}`))) return "The user did not allow the checks. Continue without them or ask.";
+      if (!(await approve(itemId, shown, "Run", `Check project: ${checks.map((c) => c.label).join(", ")}`, true))) return "The user did not allow the checks. Continue without them or ask.";
       const r = await fsApi.shell(root, cmd, 600);
       const out = stripAnsi(r.output);
       // per-check verdicts so the model sees at a glance what failed
@@ -868,7 +1069,7 @@ async function execTool(root: string, name: string, args: Record<string, unknown
     case "start_server": {
       const cmd = str("command");
       const nm = (str("name") || "dev").replace(/[^\w-]/g, "").slice(0, 24) || "dev";
-      if (!(await approve(itemId, cmd, "Start", `Start server "${nm}": ${cmd}`))) return "The user did not allow starting this server.";
+      if (!(await approve(itemId, cmd, "Start", `Start server "${nm}": ${cmd}`, true))) return "The user did not allow starting this server.";
       await invoke("proc_start", { name: nm, cwd: root, command: cmd });
       servers.set(nm, { next: 0 });
       const ready = str("ready_text");
@@ -942,6 +1143,71 @@ async function execTool(root: string, name: string, args: Record<string, unknown
       patchItem(itemId, { summary: `Console: ${l.length} new messages`, output: l.join("\n") });
       return l.length ? l.join("\n") : "No new console messages or failed requests.";
     }
+    case "ask_user": {
+      const question = str("question").trim();
+      const options = (Array.isArray(args.options) ? args.options : [])
+        .map((o) => (typeof o === "string" ? { label: o } : { label: String((o as { label?: string }).label ?? ""), description: (o as { description?: string }).description }))
+        .filter((o) => o.label)
+        .slice(0, 6);
+      if (!question) throw new Error("question is empty.");
+      // the tool card becomes a question card
+      useCode.setState((s) => ({ items: s.items.filter((i) => i.id !== itemId) }));
+      const qid = uid();
+      pushItem({ kind: "question", id: qid, question, options, multi: !!args.multi_select, status: "pending" });
+      needsYou("NiceAI has a question", question);
+      const r = await awaitAnswer(qid);
+      if (r.answer === null) {
+        patchItem(qid, { status: "skipped" } as Partial<Item>);
+        return "The user skipped this question. Use your best judgement, and say what you assumed.";
+      }
+      patchItem(qid, { status: "answered", answer: r.answer } as Partial<Item>);
+      return `The user answered: ${r.answer}`;
+    }
+    case "exit_plan_mode": {
+      const plan = str("plan").trim();
+      if (!plan) throw new Error("plan is empty.");
+      useCode.setState((s) => ({ items: s.items.filter((i) => i.id !== itemId) }));
+      const pid = uid();
+      pushItem({ kind: "planreview", id: pid, plan, status: "pending" });
+      needsYou("NiceAI has a plan for you", plan.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "") ?? "Plan ready");
+      const r = await awaitAnswer(pid);
+      if (r.approve) {
+        patchItem(pid, { status: "approved" } as Partial<Item>);
+        useCode.setState({ mode: "agent" });
+        saveCodePrefs({ mode: "agent" });
+        return "The user APPROVED the plan. You are now in agent mode and can edit files and run commands. Write the steps with update_plan, then implement the plan step by step and verify it.";
+      }
+      patchItem(pid, { status: "rejected", feedback: r.answer ?? "" } as Partial<Item>);
+      return `The user wants changes to the plan: ${r.answer || "(no details)"}\nStay in plan mode: research more if needed, then call exit_plan_mode with the revised plan.`;
+    }
+    case "git_status": {
+      const b = await git(root, "status", "--short", "--branch");
+      const l = await git(root, "log", "--oneline", "-n", "5");
+      patchItem(itemId, { summary: "Looked at git status" });
+      if (b.code !== 0) return "This folder is not a git repository.";
+      return `${b.output.trim() || "(clean)"}\n\nLast commits:\n${l.output.trim() || "(none)"}`;
+    }
+    case "git_log": {
+      const n = Math.min(50, Math.max(1, Number(args.count) || 15));
+      const a = ["log", "--oneline", "--decorate", "-n", String(n)];
+      if (str("path")) a.push("--", str("path"));
+      const r = await git(root, ...a);
+      patchItem(itemId, { summary: `Read ${n} commits${args.path ? ` of ${str("path")}` : ""}` });
+      return r.output.trim() || "(no commits)";
+    }
+    case "git_commit": {
+      const msg = str("message").trim();
+      if (!msg) throw new Error("message is empty.");
+      const files = Array.isArray(args.files) ? (args.files as unknown[]).map(String).filter(Boolean) : [];
+      const shown = `git add ${files.length ? files.join(" ") : "-A"} && git commit -m "${msg.split("\n")[0]}"`;
+      if (!(await approve(itemId, shown, "Commit", `Commit: ${msg.split("\n")[0]}`, true))) return "The user did not allow the commit.";
+      const add = await git(root, "add", ...(files.length ? ["--", ...files] : ["-A"]));
+      if (add.code !== 0) throw new Error(add.output.trim());
+      const c = await git(root, "commit", "-m", msg);
+      patchItem(itemId, { output: c.output.trim(), exitCode: c.code });
+      useCode.setState({ gitTick: Date.now() });
+      return c.code === 0 ? `Committed.\n${c.output.trim().split("\n")[0]}` : `Commit failed:\n${c.output.trim()}`;
+    }
     case "run_subagent": {
       if (subDepth > 0) throw new Error("A subagent cannot start another subagent.");
       return runSubagent(root, str("task"), str("kind") === "worker" ? "worker" : "research", itemId);
@@ -1009,6 +1275,11 @@ ${tree.join("\n")}`;
   }
   if (ctx.length) s += `\n\nFiles the user pinned for you:\n${ctx.join("\n\n")}`;
   if (st.pcAccess) s += pcSystemPrompt() + "\nThe project tools (read_file, edit_file …) work inside the project; the pc_* tools work anywhere on the PC.";
+  const mem = await projectMemory(root).catch(() => ({ text: "", files: [] as string[] }));
+  if (mem.text) s += `\n\nThe project's instructions for AI agents (follow them; they override your defaults):\n${mem.text}`;
+  s += `\n\nAsking: when the request is ambiguous or a decision is really the user's (approach, library, look, scope), call ask_user with 2-4 options instead of guessing. Don't ask what you can find out from the code. Messages marked "sent while you were working" come from the user mid-task — follow them.`;
+  if (st.mode === "plan")
+    s += `\n\nPLAN MODE IS ON. You must NOT change anything: no edits, no commands. Research the code (read, search, outline, git, web), ask the user about real decisions with ask_user, then call exit_plan_mode with a clear markdown plan: goal, the files you will change and how, the steps, and how you will verify the result. Keep the plan concrete and short.`;
   return s;
 }
 
@@ -1272,6 +1543,23 @@ const VERIFY_NUDGE = (browser: boolean) =>
   (browser ? "; if you changed anything visible in a web page, open it with browser_open (start_server first if it needs a dev server), look at the screenshot and the console errors" : "") +
   ". Fix whatever fails and check again. Then finish with a short summary that says what you verified. If checking is impossible, say why in one sentence.";
 
+/** Hand messages the user typed while the agent worked to the model (as user messages) and show them. */
+function deliverQueue(api: ApiMsg[]) {
+  const q = useCode.getState().queue;
+  if (!q.length) return;
+  useCode.setState({ queue: [] });
+  for (const text of q) {
+    pushItem({ kind: "user", id: uid(), text, queued: true });
+    api.push({ role: "user", content: `[The user sent this while you were working — take it into account now]\n${text}` });
+  }
+}
+
+/** Queue a message for the running agent. */
+export function queueMessage(text: string) {
+  const t = text.trim();
+  if (t) useCode.setState((s) => ({ queue: [...s.queue, t] }));
+}
+
 /* ---------------- agent loop ---------------- */
 
 let ctrl: AbortController | null = null;
@@ -1312,7 +1600,9 @@ export async function runAgent(userText: string, contextNote?: string[], images:
     }
   }
 
-  pushItem({ kind: "user", id: uid(), text: userText, context: ctxLabels, images: images.length ? images : undefined });
+  const userId = uid();
+  pushItem({ kind: "user", id: userId, text: userText, context: ctxLabels, images: images.length ? images : undefined, apiIndex: st.api.length });
+  turnId = userId;
   const userContent = images.length ? [...images.map((url) => ({ type: "image_url", image_url: { url } })), { type: "text", text: content }] : content;
   const api: ApiMsg[] = [...st.api, { role: "user", content: userContent }];
   pendingImages = [];
@@ -1339,26 +1629,30 @@ export async function runAgent(userText: string, contextNote?: string[], images:
 
   const hasBrowser = !!(await browserStatus().catch(() => null))?.binary;
   const [checkTool, findTool, multiEditTool, planTool] = WORKFLOW_TOOLS;
-  const tools = [
-    ...(st.pcAccess ? PC_TOOLS : []),
-    ...READ_TOOLS,
-    OUTLINE_TOOL,
-    findTool,
-    planTool,
-    ...(app.engines.chat?.vision ? [IMAGE_TOOL] : []),
-    ...EDIT_TOOLS,
-    multiEditTool,
-    ...(st.mode === "agent" ? [RUN_TOOL, checkTool, ...SERVER_TOOLS] : []),
-    ...(hasBrowser ? BROWSER_TOOLS : []),
-    ...WEB_TOOLS,
-    ...(app.settings.subagents.mode !== "off" ? [SUBAGENT_TOOL] : []),
-  ];
+  const lookTools = BROWSER_TOOLS.filter((t) => ["browser_open", "browser_read", "browser_screenshot", "browser_console"].includes(t.function.name));
+  /** Tools for the current mode: plan = read-only research + questions + exit_plan_mode; ask = no commands; agent = everything. */
+  const toolsFor = (mode: string) => {
+    const s2 = useCode.getState();
+    const read = [...READ_TOOLS, OUTLINE_TOOL, findTool, ...(app.engines.chat?.vision ? [IMAGE_TOOL] : []), ASK_TOOL, ...WEB_TOOLS, GIT_TOOLS[0], GIT_TOOLS[1]];
+    if (mode === "plan") return [...read, ...(hasBrowser ? lookTools : []), EXIT_PLAN_TOOL];
+    return [
+      ...(s2.pcAccess ? PC_TOOLS : []),
+      ...read,
+      planTool,
+      ...EDIT_TOOLS,
+      multiEditTool,
+      ...(mode === "agent" ? [RUN_TOOL, checkTool, ...SERVER_TOOLS, GIT_TOOLS[2]] : []),
+      ...(hasBrowser ? (mode === "agent" ? BROWSER_TOOLS : lookTools) : []),
+      ...(app.settings.subagents.mode !== "off" ? [SUBAGENT_TOOL] : []),
+    ];
+  };
   const nCtx = app.engines.chat?.nCtx ?? 16384;
 
   let noThinkNext = false;
   const repeatCount = new Map<string, number>();
   try {
-    const sys = await systemPrompt(root);
+    let sysMode = useCode.getState().mode;
+    let sys = await systemPrompt(root);
     // self-check: after changing files the agent must verify before it may finish (once per task)
     let edited = false;
     let verified = false;
@@ -1368,6 +1662,14 @@ export async function runAgent(userText: string, contextNote?: string[], images:
     let planNudged = false;
     let taskIdx = st.api.length;
     for (let round = 0; round < 100; round++) {
+      // plan approved mid-task → agent mode: new instructions and tools
+      if (useCode.getState().mode !== sysMode) {
+        sysMode = useCode.getState().mode;
+        sys = await systemPrompt(root);
+      }
+      const tools = toolsFor(sysMode);
+      // messages the user typed while the agent was working
+      deliverQueue(api);
       // long run? compact older steps into a summary before the memory gets slow or full
       if (round > 0 && stats.lastIn > nCtx * COMPACT_AT) {
         const tid = uid();
@@ -1490,6 +1792,7 @@ export async function runAgent(userText: string, contextNote?: string[], images:
       }
       if (!r.toolCalls.length) {
         api.push({ role: "assistant", content: r.content });
+        if (useCode.getState().queue.length) continue; // the user wrote something meanwhile: answer that too
         const open = useCode.getState().plan.map((x, i) => (x.done ? 0 : i + 1)).filter(Boolean);
         if (open.length && !planNudged) {
           planNudged = true;
@@ -1582,6 +1885,9 @@ export async function runAgent(userText: string, contextNote?: string[], images:
       pushItem({ kind: "assistant", id: uid(), text: "", reasoning: "", error: friendlyError(e) });
     }
   } finally {
+    turnId = null;
+    const last = [...useCode.getState().items].reverse().find((i) => i.kind === "assistant" && (i.text || i.error)) as Extract<Item, { kind: "assistant" }> | undefined;
+    notify(last?.error ? "NiceAI stopped" : "NiceAI is done", (last?.error ?? last?.text ?? "").replace(/[#*`_>]/g, "").trim().split("\n")[0] ?? "");
     currentUsage = null;
     stats.ms = performance.now() - taskStart;
     if (stats.steps) pushItem({ kind: "stats", id: uid(), stats: { ...stats } });
@@ -1617,10 +1923,10 @@ export function quickAction(a: QuickAction) {
   runAgentWithDisplay(prompts[a], `${labels[a]}: ${where}`);
 }
 
-async function runAgentWithDisplay(prompt: string, display: string) {
+async function runAgentWithDisplay(prompt: string, display: string, context: string[] = ["quick action"], images: string[] = []) {
   // runAgent shows the user text; we want a short label instead of the whole code block
   const before = useCode.getState().items.length;
-  const p = runAgent(prompt, ["quick action"]);
+  const p = runAgent(prompt, context, images);
   // replace the displayed text of the user item that runAgent just added
   setTimeout(() => {
     const items = useCode.getState().items;
@@ -1702,6 +2008,194 @@ export async function stopBackground() {
   for (const name of servers.keys()) await invoke("proc_stop", { name }).catch(() => {});
   servers.clear();
   await browserClose().catch(() => {});
+}
+
+/* ---------------- what you type: commands, notes, @files ---------------- */
+
+const note = (summary: string, output?: string) => pushItem({ kind: "tool", id: uid(), name: "note", args: {}, status: "done", summary, output });
+
+const HELP = `**Commands** — type \`/\` in the box
+${BUILTIN_COMMANDS.map((c) => `- \`/${c.name}\` — ${c.description}`).join("\n")}
+- your own: put \`name.md\` files in \`.niceai/commands/\` → \`/name\` (\`$ARGUMENTS\` = what you type after it)
+
+**Prefixes**
+- \`# text\` — save a note to the project memory (${MEMORY_FILE})
+- \`@path/file\` — attach a file to your message (autocomplete after @)
+
+**Keys**
+- **Enter** send · **Shift+Enter** new line · **↑ / ↓** earlier prompts
+- **Esc** stop the agent · **Shift+Tab** switch Ask / Plan / Agent
+- **Alt+Y / Alt+N** accept / reject · **Alt+1-4** answer a question
+
+**While it works** you can keep typing: your message is delivered at its next step.`;
+
+/**
+ * Everything typed into the Code box goes through here: /commands, "# note", @file mentions,
+ * messages for a running agent, then the agent itself.
+ */
+export async function runInput(raw: string, images: string[] = []): Promise<void> {
+  const st = useCode.getState();
+  const root = st.root;
+  const text = raw.trim();
+  if (!root || (!text && !images.length)) return;
+  if (st.running) {
+    queueMessage(text);
+    return;
+  }
+  rememberPrompt(root, text);
+
+  // "# always use pnpm" → project memory
+  if (/^#(?!#)\s*\S/.test(text)) {
+    await addMemoryNote(root, text.replace(/^#\s*/, ""));
+    note(`Saved to project memory (${MEMORY_FILE})`, text.replace(/^#\s*/, ""));
+    projectMemory(root).then((m) => useCode.setState({ memoryFiles: m.files }));
+    useCode.setState({ treeTick: Date.now() });
+    return;
+  }
+
+  if (text.startsWith("/")) {
+    const cmd = text.slice(1).split(/\s+/)[0].toLowerCase();
+    const args = text.slice(1 + cmd.length).trim();
+    const wf = (id: string) => BUILTIN_WORKFLOWS.find((w) => w.id === id)!.prompt + (args ? `\n\nFocus: ${args}` : "");
+    switch (cmd) {
+      case "help":
+        pushItem({ kind: "assistant", id: uid(), text: HELP, reasoning: "" });
+        return;
+      case "clear":
+        newSession();
+        return;
+      case "plan":
+        useCode.setState({ mode: "plan" });
+        saveCodePrefs({ mode: "plan" });
+        if (args) await runAgentWithDisplay(args, text, []);
+        else note("Plan mode on — the agent researches and proposes a plan before changing anything");
+        return;
+      case "init":
+        return runAgentWithDisplay(
+          `Explore this project and write ${MEMORY_FILE} at the project root: the instructions an AI coding agent needs here. Sections: what the project is (2-3 lines); how to install, run, build, test and lint (exact commands, verified from package.json / Makefile / README etc.); the folder structure with the most important files; code style and conventions you observe; gotchas. Under 80 lines, concrete, no filler. If ${MEMORY_FILE} already exists, improve it instead.${args ? `\n\nAlso: ${args}` : ""}`,
+          text,
+          [],
+        );
+      case "review":
+        return runAgentWithDisplay(wf("review"), text, []);
+      case "fix":
+        return runAgentWithDisplay(wf("fix-errors"), text, []);
+      case "test":
+        return runAgentWithDisplay(wf("tests"), text, []);
+      case "commit":
+        return runAgentWithDisplay(
+          `Commit my changes: look at git_status and git_diff, then call git_commit with a clear message (summary ≤ 72 characters in the imperative, then a short body if useful). Group unrelated changes into separate commits.${args ? `\n\n${args}` : ""}`,
+          text,
+          [],
+        );
+      case "compact":
+        await compactNow();
+        return;
+      case "undo": {
+        const last = [...st.items].reverse().find((i) => i.kind === "user" && i.checkpoint && Object.keys(i.checkpoint).length);
+        if (!last) note("Nothing to undo — no file changes in this session");
+        else await rewind(last.id, false);
+        return;
+      }
+      case "memory": {
+        if (!(await fsApi.exists(root, MEMORY_FILE))) await fsApi.write(root, MEMORY_FILE, `# ${root.split("/").pop()}\n\nInstructions for AI coding agents working in this project.\n`);
+        window.dispatchEvent(new Event("niceai-open-editor"));
+        openFile(MEMORY_FILE);
+        useCode.setState({ treeTick: Date.now() });
+        return;
+      }
+      case "cost": {
+        const all = st.items.filter((i): i is Extract<Item, { kind: "stats" }> => i.kind === "stats").map((i) => i.stats);
+        if (!all.length) return note("No tasks yet in this session");
+        const sum = all.reduce((a, b) => ({ ...a, inTok: a.inTok + b.inTok, cachedTok: a.cachedTok + b.cachedTok, outTok: a.outTok + b.outTok, genMs: a.genMs + b.genMs, steps: a.steps + b.steps, ms: a.ms + b.ms, cost: a.cost + b.cost }));
+        pushItem({ kind: "stats", id: uid(), stats: sum });
+        return;
+      }
+      case "export":
+        window.dispatchEvent(new Event("niceai-export-session"));
+        return;
+      default: {
+        const custom = await customCommandText(root, cmd, args).catch(() => null);
+        if (custom) return runAgentWithDisplay(custom, text, []);
+        useStore.getState().toast(`Unknown command /${cmd} — type /help`, "error");
+        return;
+      }
+    }
+  }
+
+  // @file mentions: attach those files
+  const files = new Set(await fsApi.tree(root, 20000).catch(() => [] as string[]));
+  const paths = mentionedPaths(text, files);
+  if (paths.length) {
+    const blocks: string[] = [];
+    for (const p of paths.slice(0, 8)) {
+      const c = await fsApi.read(root, p).catch(() => null);
+      if (c === null) continue;
+      seen.set(p, c);
+      blocks.push(`<file path="${p}">\n${c.length > 24000 ? c.slice(0, 24000) + "\n…(truncated — use read_file for the rest)" : c}\n</file>`);
+    }
+    return runAgentWithDisplay(`${text}\n\nAttached files:\n${blocks.join("\n\n")}`, text, paths.map((p) => `@${p}`), images);
+  }
+  return runAgent(text, undefined, images);
+}
+
+/**
+ * Undo every file change since a message of yours. chatToo also removes that message and everything
+ * after it from the conversation (the model forgets it); otherwise the model is told about the undo.
+ */
+export async function rewind(userItemId: string, chatToo: boolean): Promise<number> {
+  const st = useCode.getState();
+  if (!st.root) return 0;
+  if (st.running) stopAgent();
+  const idx = st.items.findIndex((i) => i.id === userItemId);
+  if (idx < 0) return 0;
+  const restore = new Map<string, string | null>();
+  for (const it of st.items.slice(idx)) if (it.kind === "user" && it.checkpoint) for (const [p, c] of Object.entries(it.checkpoint)) if (!restore.has(p)) restore.set(p, c);
+  for (const [p, c] of restore) {
+    if (c === null) await fsApi.prog(st.root, "rm", ["-f", "--", p]).catch(() => {});
+    else await fsApi.write(st.root, p, c);
+    seen.delete(p);
+    reloadIfOpen(p);
+  }
+  const u = st.items[idx] as Extract<Item, { kind: "user" }>;
+  if (chatToo) {
+    useCode.setState({ items: st.items.slice(0, idx), api: st.api.slice(0, u.apiIndex ?? st.api.length), plan: [], taskStats: null });
+  } else {
+    useCode.setState({
+      items: st.items.map((i, k) => (k >= idx && i.kind === "user" ? { ...i, checkpoint: undefined } : i)),
+      api: [...st.api, { role: "user", content: `[The user undid all file changes made since their message "${u.text.slice(0, 120)}". ${restore.size} file(s) are back to their earlier state — re-read files before editing them.]` }],
+    });
+    note(`Rewound ${restore.size} file${restore.size === 1 ? "" : "s"} to before “${u.text.slice(0, 50)}”`, [...restore.keys()].join("\n"));
+  }
+  useCode.setState({ gitTick: Date.now(), treeTick: Date.now() });
+  persistSession();
+  return restore.size;
+}
+
+/** /compact: summarize the conversation now. */
+export async function compactNow() {
+  const st = useCode.getState();
+  const base = useStore.getState().baseUrl("chat");
+  if (!base || st.running) return;
+  const api = [...st.api];
+  if (api.length < 4) return note("Nothing to compact yet");
+  let taskIdx = 0;
+  for (let i = api.length - 1; i >= 0; i--) if (api[i].role === "user") {
+    taskIdx = i;
+    break;
+  }
+  const tid = uid();
+  const before = Math.round(JSON.stringify(api).length / 3.2);
+  pushItem({ kind: "tool", id: tid, name: "compact", args: {}, status: "running", summary: "Summarizing the conversation…" });
+  try {
+    const next = await compactHistory(base, api, taskIdx, new AbortController().signal, tid);
+    if (!next) return patchItem(tid, { status: "done", summary: "Nothing older to compact" });
+    useCode.setState({ api: next });
+    patchItem(tid, { status: "done", summary: `Compacted memory: ~${(before / 1000).toFixed(1)}k → ~${(JSON.stringify(next).length / 3200).toFixed(1)}k tokens` });
+    persistSession();
+  } catch (e) {
+    patchItem(tid, { status: "error", summary: "Could not compact", output: String(e) });
+  }
 }
 
 /* ---------------- git helpers ---------------- */

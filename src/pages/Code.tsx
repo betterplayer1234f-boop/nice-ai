@@ -1,17 +1,20 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import {
   FolderOpen, Folder, FileText, ChevronRight, GitBranch, Search, Files, X, Pin, PinOff, Play, Square, Check, Ban, Terminal as TermIcon,
   RefreshCw, Brain, Bot, MessageSquare, Plus, Loader2, AlertTriangle, ChevronDown, Bug, MessageSquareCode, FlaskConical, Gauge,
   Upload, GitCommit, Save, Circle, PanelLeft, Maximize2, Minimize2, Image as ImageIcon, Monitor, ArrowUp, PenLine,
-  Globe, Server, ShieldCheck, ListChecks, Coins, Workflow, ScanSearch, Power, Zap, Paperclip, Users, Code2, PanelRight, Cpu, FileCode2, Layers,
+  Globe, Server, ShieldCheck, ListChecks, Coins, Workflow, ScanSearch, Power, Zap, Paperclip, Users, Code2, PanelRight, Cpu, FileCode2, Layers, ShieldAlert, History, Undo2, Map as MapIcon, Hourglass, BookMarked, Pencil,
 } from "lucide-react";
 import {
   useCode, fsApi, git, openFile, openProject, closeTab, newSession, runAgent, stopAgent, decide, quickAction, aiCommitMessage,
   loadCodePrefs, saveCodePrefs, openDiffTab, rel, loadWorkflows, saveCustomWorkflow, deleteCustomWorkflow, runWorkflow, stopBackground,
-  serverUrl, type FsEntry, type Item, type TaskStats,
+  serverUrl, runInput, queueMessage, answerQuestion, reviewPlan, rewind, listSessions, openSession, renameSession, deleteSession, sessionMarkdown,
+  type FsEntry, type Item, type TaskStats, type SessionInfo,
 } from "../lib/code";
+import { BUILTIN_COMMANDS, MEMORY_FILE, allowedPrefixes, commandPrefix, customCommands, promptHistory, removeAllowed, type SlashCommand } from "../lib/harness";
+import { api as appApi } from "../lib/api";
 import { useStore } from "../lib/store";
 import { t } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
@@ -217,6 +220,9 @@ function SessionPanel({ root, onPick }: { root: string; onPick: () => void }) {
   const [procs, setProcs] = useState<{ name: string; command: string; running: boolean; exit_code: number | null; secs: number }[]>([]);
   const [browser, setBrowser] = useState(false);
   const gitTick = useCode((s) => s.gitTick);
+  const memoryFiles = useCode((s) => s.memoryFiles);
+  const [allowed, setAllowed] = useState<string[]>(() => allowedPrefixes(root));
+  useEffect(() => setAllowed(allowedPrefixes(root)), [root, items.length]);
 
   useEffect(() => {
     git(root, "rev-parse", "--abbrev-ref", "HEAD").then((r) => setBranch(r.code === 0 ? r.output.trim() : "")).catch(() => setBranch(""));
@@ -263,6 +269,34 @@ function SessionPanel({ root, onPick }: { root: string; onPick: () => void }) {
           <Cpu size={14} />
           <span className="ellipsis">{engine?.model ? engine.model.split("/").pop()?.replace(/-0000\d-of-0000\d|\.gguf$/g, "") : t("No model loaded")}</span>
         </div>
+      </SessionSection>
+      <SessionSection title={t("Memory")}>
+        {memoryFiles.length ? (
+          memoryFiles.map((f) => (
+            <button key={f} className="sp-row" title={t("Project instructions the agent always reads")} onClick={() => (window.dispatchEvent(new Event("niceai-open-editor")), openFile(f))}>
+              <BookMarked size={14} />
+              <span className="ellipsis">{f}</span>
+            </button>
+          ))
+        ) : (
+          <button className="sp-row" onClick={() => runInput("/init")}>
+            <BookMarked size={14} />
+            <span className="ellipsis">{t("Create")} {MEMORY_FILE} (/init)</span>
+          </button>
+        )}
+        {allowed.length > 0 && (
+          <div className="sp-allowed">
+            <span className="muted small">{t("Always allowed")}:</span>
+            {allowed.map((a) => (
+              <span key={a} className="tag mono">
+                {a}
+                <button title={t("Ask again for this")} onClick={() => (removeAllowed(root, a), setAllowed(allowedPrefixes(root)))}>
+                  <X size={10} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
       </SessionSection>
       <SessionSection title={t("Context")} right={nCtx ? <span className="sp-meta">{pct}%</span> : null}>
         <div className="sp-ctx" title={`${used.toLocaleString()} / ${nCtx.toLocaleString()} ${t("tokens")}`}>
@@ -756,7 +790,7 @@ function WorkflowBar({ disabled }: { disabled: boolean }) {
 
 /** Reads, searches, outlines … are "quiet": consecutive ones collapse into one line. */
 const isQuiet = (it: Item) =>
-  it.kind === "tool" && !it.diff && it.command === undefined && !it.image && it.name !== "run_subagent" && it.name !== "self_check" && it.name !== "compact" && !it.sub && (it.status === "done" || it.status === "error");
+  it.kind === "tool" && !it.diff && it.command === undefined && !it.image && it.name !== "run_subagent" && it.name !== "self_check" && it.name !== "compact" && it.name !== "note" && !it.sub && (it.status === "done" || it.status === "error");
 
 type Row = { kind: "item"; it: Item } | { kind: "group"; id: string; items: Extract<Item, { kind: "tool" }>[] };
 
@@ -811,7 +845,6 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
   const running = useCode((s) => s.running);
   const mode = useCode((s) => s.mode);
   const thinking = useCode((s) => s.thinking);
-  const autoAccept = useCode((s) => s.autoAccept);
   const pcAccess = useCode((s) => s.pcAccess);
   const pinned = useCode((s) => s.pinned);
   const active = useCode((s) => s.active);
@@ -867,14 +900,88 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
     return () => window.removeEventListener("keydown", h);
   }, [first?.id]);
 
+  const root = useCode((s) => s.root);
+  const queue = useCode((s) => s.queue);
+  const perm = useCode((s) => s.perm);
+  const [cmds, setCmds] = useState<SlashCommand[]>(BUILTIN_COMMANDS);
+  const [files, setFiles] = useState<string[]>([]);
+  const [menu, setMenu] = useState<{ kind: "slash" | "at"; items: { label: string; desc?: string; insert: string }[]; idx: number; start: number } | null>(null);
+  const hist = useRef(-1);
+
+  // commands (built-in + .niceai/commands) and the file list for @-mentions
+  useEffect(() => {
+    if (!root) return;
+    customCommands(root).then((c) => setCmds([...BUILTIN_COMMANDS, ...c]));
+    fsApi.tree(root, 20000).then(setFiles).catch(() => setFiles([]));
+  }, [root, useCode((s) => s.treeTick)]);
+
+  // export the session (from /export or the session menu)
+  useEffect(() => {
+    const h = async () => {
+      const name = (useCode.getState().sessionTitle || "niceai-session").replace(/[^\w-]+/g, "-").slice(0, 50);
+      const dest = await save({ defaultPath: `${await appApi.homeDir()}/${name}.md`, filters: [{ name: "Markdown", extensions: ["md"] }] });
+      if (dest) await appApi.writeText(dest, sessionMarkdown()).then(() => useStore.getState().toast(t("Session saved"), "success"));
+    };
+    window.addEventListener("niceai-export-session", h);
+    return () => window.removeEventListener("niceai-export-session", h);
+  }, []);
+
+  // Esc stops the agent (when no menu is open)
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && useCode.getState().running) stopAgent();
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, []);
+
+  /** Suggestions while typing: "/" at the start → commands, "@…" before the caret → files. */
+  const updateMenu = (v: string, caret: number) => {
+    if (/^\/[\w-]*$/.test(v)) {
+      const q = v.slice(1).toLowerCase();
+      const items = cmds.filter((c) => c.name.startsWith(q)).map((c) => ({ label: "/" + c.name, desc: c.description + (c.custom ? " · custom" : ""), insert: "/" + c.name + " " }));
+      setMenu(items.length ? { kind: "slash", items, idx: 0, start: 0 } : null);
+      return;
+    }
+    const m = v.slice(0, caret).match(/(^|\s)@([\w./-]*)$/);
+    if (m && files.length) {
+      const q = m[2].toLowerCase();
+      const ranked = files
+        .filter((f) => f.toLowerCase().includes(q))
+        .sort((a, b) => Number(!a.toLowerCase().split("/").pop()!.startsWith(q)) - Number(!b.toLowerCase().split("/").pop()!.startsWith(q)) || a.length - b.length)
+        .slice(0, 8);
+      setMenu(ranked.length ? { kind: "at", items: ranked.map((f) => ({ label: f, insert: "@" + f + " " })), idx: 0, start: caret - m[2].length - 1 } : null);
+      return;
+    }
+    setMenu(null);
+  };
+  const applyMenu = (i: number) => {
+    if (!menu) return;
+    const it = menu.items[i];
+    const el = ta.current;
+    const caret = el?.selectionStart ?? text.length;
+    const next = menu.kind === "slash" ? it.insert : text.slice(0, menu.start) + it.insert + text.slice(caret);
+    setText(next);
+    setMenu(null);
+    requestAnimationFrame(() => {
+      el?.focus();
+      const pos = menu.kind === "slash" ? next.length : menu.start + it.insert.length;
+      el?.setSelectionRange(pos, pos);
+    });
+  };
+  const setMode = (m: "ask" | "plan" | "agent") => (useCode.setState({ mode: m }), saveCodePrefs({ mode: m }));
+
   const send = () => {
     const v = text.trim();
-    if ((!v && !images.length) || running) return;
+    if (!v && !images.length) return;
     const imgs = images;
     setText("");
     setImages([]);
+    setMenu(null);
+    hist.current = -1;
     stick.current = true;
-    runAgent(v || t("Look at this image."), undefined, imgs);
+    if (running) queueMessage(v);
+    else runInput(v || t("Look at this image."), imgs);
   };
 
   const ctxChips = useMemo(() => {
@@ -889,14 +996,18 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
   return (
     <div className={`code-assistant ${centered ? "centered" : ""}`} style={width ? { width } : { flex: 1 }}>
       <div className="as-head">
-        <SegBox>
-          <button className={mode === "ask" ? "on" : ""} onClick={() => (useCode.setState({ mode: "ask" }), saveCodePrefs({ mode: "ask" }))} title={t("Reads files and suggests edits. Never runs commands.")}>
+        <SegBox title="Shift+Tab">
+          <button className={mode === "ask" ? "on" : ""} onClick={() => setMode("ask")} title={t("Ask: reads and suggests edits, never runs commands")}>
             <MessageSquare size={13} /> {t("Ask")}
           </button>
-          <button className={mode === "agent" ? "on" : ""} onClick={() => (useCode.setState({ mode: "agent" }), saveCodePrefs({ mode: "agent" }))} title={t("Builds, runs checks and tests in the browser (asks you first).")}>
+          <button className={mode === "plan" ? "on" : ""} onClick={() => setMode("plan")} title={t("Plan: researches read-only, then shows you a plan to approve")}>
+            <MapIcon size={13} /> {t("Plan")}
+          </button>
+          <button className={mode === "agent" ? "on" : ""} onClick={() => setMode("agent")} title={t("Agent: builds, runs checks and tests in the browser")}>
             <Bot size={13} /> Agent
           </button>
         </SegBox>
+        <SessionMenu />
         <span className="grow" />
         {taskStats && taskStats.steps > 0 && <StatsLine s={taskStats} compact />}
         <button className="icon-btn" title={t("Stop background servers and the browser")} onClick={() => stopBackground()}>
@@ -966,7 +1077,12 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
             <button className="btn small" onClick={() => decide(first.id, false)} title="Alt+N">
               {first.diff ? t("Reject") : t("Skip")}
             </button>
-            <button className="btn small primary" onClick={() => decide(first.id, true)} title="Alt+Y">
+            {first.allowable && (
+              <button className="btn small ghost" onClick={() => decide(first.id, true, true)} title={t("Never ask again for commands starting like this in this project")}>
+                {t("Always allow")}
+              </button>
+            )}
+            <button className={`btn small ${first.danger ? "danger" : "primary"}`} onClick={() => decide(first.id, true)} title="Alt+Y">
               {first.diff ? (
                 <>
                   <Check size={13} /> {t("Accept")}
@@ -984,6 +1100,18 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
         <PlanCard />
         {!running && items.length > 0 && <WorkflowBar disabled={running || engine?.status !== "ready"} />}
         {items.length === 0 && <WorkflowBar disabled={engine?.status !== "ready"} />}
+        {queue.length > 0 && (
+          <div className="queue-list">
+            {queue.map((q, i) => (
+              <span key={i} className="queue-chip" title={q}>
+                <Hourglass size={12} /> <span className="ellipsis">{q}</span>
+                <button onClick={() => useCode.setState((s) => ({ queue: s.queue.filter((_, j) => j !== i) }))}>
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div
           className="composer panel vt-composer"
           onDragOver={(e) => {
@@ -1036,16 +1164,76 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
                 addImages(files);
               }
             }}
-            placeholder={engine?.status === "ready" ? (mode === "agent" ? t("Give the agent a task…") : t("Ask about your code…")) : t("Load a model first (top right).")}
+            placeholder={
+              engine?.status !== "ready"
+                ? t("Load a model first (top right).")
+                : running
+                  ? t("Add a message — it reaches the agent at its next step…")
+                  : mode === "plan"
+                    ? t("What should we plan? (/ commands, @ files)")
+                    : mode === "agent"
+                      ? t("Give the agent a task… (/ commands, @ files, # memory)")
+                      : t("Ask about your code… (/ commands, @ files)")
+            }
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => (setText(e.target.value), updateMenu(e.target.value, e.target.selectionStart ?? e.target.value.length))}
             onKeyDown={(e) => {
+              if (menu) {
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  const n = menu.items.length;
+                  setMenu({ ...menu, idx: (menu.idx + (e.key === "ArrowDown" ? 1 : n - 1)) % n });
+                  return;
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault();
+                  applyMenu(menu.idx);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setMenu(null);
+                  return;
+                }
+              }
+              if (e.key === "Tab" && e.shiftKey) {
+                e.preventDefault();
+                setMode(mode === "ask" ? "plan" : mode === "plan" ? "agent" : "ask");
+                return;
+              }
+              const el = e.currentTarget;
+              if ((e.key === "ArrowUp" || e.key === "ArrowDown") && root && (el.selectionStart === 0 || hist.current >= 0) && !e.shiftKey) {
+                const h = promptHistory(root);
+                if (e.key === "ArrowUp" && h.length && (hist.current >= 0 || !text.trim() || el.selectionStart === 0)) {
+                  e.preventDefault();
+                  hist.current = Math.min(h.length - 1, hist.current + 1);
+                  setText(h[hist.current]);
+                  return;
+                }
+                if (e.key === "ArrowDown" && hist.current >= 0) {
+                  e.preventDefault();
+                  hist.current -= 1;
+                  setText(hist.current >= 0 ? h[hist.current] : "");
+                  return;
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 send();
               }
             }}
+            onBlur={() => setTimeout(() => setMenu(null), 150)}
           />
+          {menu && (
+            <div className="cmd-menu panel">
+              {menu.items.map((it, i) => (
+                <button key={it.label} className={i === menu.idx ? "on" : ""} onMouseEnter={() => setMenu({ ...menu, idx: i })} onMouseDown={(e) => (e.preventDefault(), applyMenu(i))}>
+                  <span className="mono">{it.label}</span>
+                  {it.desc && <span className="muted small ellipsis">{it.desc}</span>}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="composer-bar">
             <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={(e) => e.target.files && (addImages(e.target.files), (e.target.value = ""))} />
             <button className="chip-btn" title={t("Add image (or paste with Ctrl+V)")} onClick={() => fileInput.current?.click()}>
@@ -1058,19 +1246,31 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
             <button className={`chip-btn ${pcAccess ? "on" : ""}`} title={t("Let the AI use your whole PC, not just this project (asks for permission)")} onClick={() => useCode.setState({ pcAccess: !pcAccess })}>
               <Monitor size={15} /> <span>PC</span>
             </button>
-            <button
-              className={`chip-btn ${autoAccept ? "on warn" : ""}`}
-              title={t("Auto: apply edits, run commands and start servers without asking. Internet pages still ask.")}
-              onClick={() => useCode.setState({ autoAccept: !autoAccept })}
+            <select
+              className={`select depth-select perm-select ${perm === "auto" ? "warn" : ""}`}
+              value={perm}
+              title={t("What the agent may do without asking. Dangerous commands always ask.")}
+              onChange={(e) => {
+                const v = e.target.value as "ask" | "edits" | "auto";
+                useCode.setState({ perm: v });
+                saveCodePrefs({ perm: v });
+              }}
             >
-              <Zap size={15} /> <span>{t("Auto")}</span>
-            </button>
+              <option value="ask">{t("Ask first")}</option>
+              <option value="edits">{t("Accept edits")}</option>
+              <option value="auto">{t("Auto")}</option>
+            </select>
             <span className="grow" />
-            {running ? (
-              <button key="stop" className="send stop" title={t("Stop")} onClick={stopAgent}>
-                <Square size={11} fill="currentColor" />
+            {running && (text.trim() ? (
+              <button key="queue" className="send" title={t("Send to the agent at its next step")} onClick={send}>
+                <ArrowUp size={17} strokeWidth={2.4} />
               </button>
             ) : (
+              <button key="stop" className="send stop" title={`${t("Stop")} (Esc)`} onClick={stopAgent}>
+                <Square size={11} fill="currentColor" />
+              </button>
+            ))}
+            {!running && (
               <button key="send" className="send" title={t("Send")} disabled={!text.trim() && !images.length} onClick={send}>
                 <ArrowUp size={17} strokeWidth={2.4} />
               </button>
@@ -1119,10 +1319,19 @@ const ItemView = memo(function ItemView({ it }: { it: Item }) {
       </div>
     );
   }
+  if (it.kind === "question") return <QuestionCard it={it} />;
+  if (it.kind === "planreview") return <PlanCard2 it={it} />;
   if (it.kind === "user") {
+    const changed = it.checkpoint ? Object.keys(it.checkpoint).length : 0;
     return (
-      <div className="msg user">
+      <div className={`msg user ${it.queued ? "queued" : ""}`}>
+        {changed > 0 && <RewindButton id={it.id} files={changed} />}
         <div className="bubble">
+          {it.queued && (
+            <div className="queued-tag">
+              <Hourglass size={11} /> {t("sent while it was working")}
+            </div>
+          )}
           {it.images && (
             <div className="msg-images">
               {it.images.map((src, i) => (
@@ -1196,7 +1405,12 @@ const ItemView = memo(function ItemView({ it }: { it: Item }) {
   if (it.command !== undefined || it.name === "run_command") {
     const verb = it.ask ?? "Run";
     return (
-      <div id={`item-${it.id}`} className={`as-tool cmd st-${it.status} ${it.sub ? "sub" : ""}`}>
+      <div id={`item-${it.id}`} className={`as-tool cmd st-${it.status} ${it.sub ? "sub" : ""} ${it.danger ? "danger" : ""}`}>
+        {it.danger && it.status === "pending" && (
+          <div className="danger-line">
+            <ShieldAlert size={13} /> {t("Careful: this command")} {t(it.danger)}. {t("It always asks, even in Auto.")}
+          </div>
+        )}
         <div className="tool-head static">
           {verb === "Open" ? <Globe size={13} /> : verb === "Start" ? <Server size={13} /> : it.name === "check_project" ? <ShieldCheck size={13} /> : <TermIcon size={13} />}
           <code className="ellipsis mono small cmd-text" title={it.command}>
@@ -1209,7 +1423,12 @@ const ItemView = memo(function ItemView({ it }: { it: Item }) {
               <button className="btn small" onClick={() => decide(it.id, false)}>
                 {t("Skip")}
               </button>
-              <button className="btn small primary" onClick={() => decide(it.id, true)}>
+              {it.allowable && (
+                <button className="btn small ghost" title={t("Run it, and never ask again for commands starting like this in this project")} onClick={() => decide(it.id, true, true)}>
+                  {t("Always allow")} <code>{commandPrefix(it.command ?? "")}</code>
+                </button>
+              )}
+              <button className={`btn small ${it.danger ? "danger" : "primary"}`} onClick={() => decide(it.id, true)}>
                 <Play size={12} /> {t(verb)}
               </button>
             </>
@@ -1251,4 +1470,224 @@ function StatusTag({ s }: { s: string }) {
   if (s === "error") return <span className="tag">{t("error")}</span>;
   if (s === "pending") return <span className="tag accent">{t("waiting for you")}</span>;
   return null;
+}
+
+/* ---------------- questions, plans, rewind, sessions ---------------- */
+
+function QuestionCard({ it }: { it: Extract<Item, { kind: "question" }> }) {
+  const [other, setOther] = useState("");
+  const [picked, setPicked] = useState<string[]>([]);
+  const pending = it.status === "pending";
+  useEffect(() => {
+    if (!pending || it.multi) return;
+    const h = (e: KeyboardEvent) => {
+      const n = Number(e.key);
+      if (e.altKey && n >= 1 && n <= it.options.length) (e.preventDefault(), answerQuestion(it.id, it.options[n - 1].label));
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [pending, it.id]);
+  return (
+    <div className={`question-card ${pending ? "pending" : ""}`}>
+      <div className="qc-head">
+        <CircleHelpIcon /> <span>{it.question}</span>
+      </div>
+      {pending ? (
+        <>
+          <div className="qc-options">
+            {it.options.map((o, i) =>
+              it.multi ? (
+                <label key={o.label} className={`qc-opt ${picked.includes(o.label) ? "on" : ""}`}>
+                  <input type="checkbox" checked={picked.includes(o.label)} onChange={() => setPicked((p) => (p.includes(o.label) ? p.filter((x) => x !== o.label) : [...p, o.label]))} />
+                  <span>
+                    <b>{o.label}</b>
+                    {o.description && <span className="muted small">{o.description}</span>}
+                  </span>
+                </label>
+              ) : (
+                <button key={o.label} className="qc-opt" onClick={() => answerQuestion(it.id, o.label)} title={`Alt+${i + 1}`}>
+                  <span className="qc-key">{i + 1}</span>
+                  <span>
+                    <b>{o.label}</b>
+                    {o.description && <span className="muted small">{o.description}</span>}
+                  </span>
+                </button>
+              ),
+            )}
+          </div>
+          <div className="qc-other">
+            <input
+              className="input"
+              placeholder={t("Or type your own answer…")}
+              value={other}
+              onChange={(e) => setOther(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && other.trim() && answerQuestion(it.id, other.trim())}
+            />
+            {it.multi && (
+              <button className="btn small primary" disabled={!picked.length && !other.trim()} onClick={() => answerQuestion(it.id, [...picked, other.trim()].filter(Boolean).join(", "))}>
+                {t("Answer")}
+              </button>
+            )}
+            {!it.multi && other.trim() && (
+              <button className="btn small primary" onClick={() => answerQuestion(it.id, other.trim())}>
+                {t("Answer")}
+              </button>
+            )}
+            <button className="btn small ghost" onClick={() => answerQuestion(it.id, null)}>
+              {t("Skip")}
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="qc-answer">{it.status === "skipped" ? <span className="muted">{t("skipped — the agent decides")}</span> : <b>{it.answer}</b>}</div>
+      )}
+    </div>
+  );
+}
+const CircleHelpIcon = () => <MessageSquare size={14} className="qc-icon" />;
+
+function PlanCard2({ it }: { it: Extract<Item, { kind: "planreview" }> }) {
+  const [fb, setFb] = useState<string | null>(null);
+  const pending = it.status === "pending";
+  return (
+    <div className={`planreview ${it.status}`}>
+      <div className="pr-head">
+        <MapIcon size={14} /> <b>{t("Plan")}</b>
+        <span className="grow" />
+        {it.status === "approved" && <span className="tag ok">{t("approved")}</span>}
+        {it.status === "rejected" && <span className="tag">{t("sent back")}</span>}
+      </div>
+      <div className="md pr-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(it.plan) }} />
+      {it.feedback && <div className="pr-feedback muted small">↳ {it.feedback}</div>}
+      {pending && (
+        <div className="pr-actions">
+          {fb === null ? (
+            <>
+              <button className="btn small" onClick={() => setFb("")}>
+                <Pencil size={12} /> {t("Change…")}
+              </button>
+              <button className="btn small primary" onClick={() => reviewPlan(it.id, true)}>
+                <Check size={12} /> {t("Approve & build")}
+              </button>
+            </>
+          ) : (
+            <>
+              <input
+                className="input grow"
+                autoFocus
+                placeholder={t("What should change?")}
+                value={fb}
+                onChange={(e) => setFb(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && fb.trim() && reviewPlan(it.id, false, fb.trim())}
+              />
+              <button className="btn small primary" disabled={!fb.trim()} onClick={() => reviewPlan(it.id, false, fb.trim())}>
+                {t("Send")}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RewindButton({ id, files }: { id: string; files: number }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    window.addEventListener("mousedown", h);
+    return () => window.removeEventListener("mousedown", h);
+  }, [open]);
+  return (
+    <div className="rewind" ref={ref}>
+      <button className="icon-btn tiny" title={t("Rewind")} onClick={() => setOpen(!open)}>
+        <Undo2 size={13} />
+      </button>
+      {open && (
+        <div className="menu panel rewind-menu">
+          <button onClick={() => (setOpen(false), rewind(id, false))}>
+            <Undo2 size={13} /> {t("Undo file changes since here")} <span className="muted small">({files})</span>
+          </button>
+          <button onClick={async () => (setOpen(false), (await askConfirm(t("Undo the file changes AND remove this message and everything after it from the conversation?"))) && rewind(id, true))}>
+            <History size={13} /> {t("Undo changes and rewind the chat")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SessionMenu() {
+  const root = useCode((s) => s.root);
+  const sessionId = useCode((s) => s.sessionId);
+  const title = useCode((s) => s.sessionTitle);
+  const items = useCode((s) => s.items);
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState<SessionInfo[]>([]);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (open && root) listSessions(root).then(setList);
+  }, [open, root]);
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    window.addEventListener("mousedown", h);
+    return () => window.removeEventListener("mousedown", h);
+  }, [open]);
+  const shown = title || (items.find((i) => i.kind === "user") as Extract<Item, { kind: "user" }> | undefined)?.text || t("New session");
+  const ago = (ms: number) => {
+    const m = Math.round((Date.now() - ms) / 60000);
+    return m < 1 ? t("now") : m < 60 ? `${m} min` : m < 1440 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`;
+  };
+  return (
+    <div className="session-menu" ref={ref}>
+      <button className="sm-btn" onClick={() => setOpen(!open)} title={t("Sessions")}>
+        <History size={13} /> <span className="ellipsis">{shown}</span> <ChevronDown size={12} />
+      </button>
+      {open && (
+        <div className="menu panel sm-pop">
+          <button onClick={() => (setOpen(false), newSession())}>
+            <Plus size={13} /> {t("New session")}
+          </button>
+          <div className="sm-list">
+            {list.map((s) => (
+              <div key={s.id} className={`sm-row ${s.id === sessionId ? "on" : ""}`}>
+                <button className="sm-open" onClick={() => (setOpen(false), openSession(s.id))}>
+                  <span className="ellipsis">{s.title}</span>
+                  <span className="muted small">
+                    {s.messages} · {ago(s.updatedAt)}
+                  </span>
+                </button>
+                <button
+                  className="icon-btn tiny"
+                  title={t("Rename")}
+                  onClick={async () => {
+                    const v = await askText(t("Session name"), s.title);
+                    if (v?.trim()) (await renameSession(s.id, v), root && setList(await listSessions(root)));
+                  }}
+                >
+                  <Pencil size={11} />
+                </button>
+                <button
+                  className="icon-btn tiny"
+                  title={t("Delete")}
+                  onClick={async () => {
+                    if (await askConfirm(`${t("Delete session")} "${s.title}"?`)) (await deleteSession(s.id), root && setList(await listSessions(root)));
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+            {list.length === 0 && <div className="muted small pad">{t("No saved sessions yet")}</div>}
+          </div>
+          <button onClick={() => (setOpen(false), window.dispatchEvent(new Event("niceai-export-session")))}>
+            <FileText size={13} /> {t("Export as Markdown")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
