@@ -1,30 +1,34 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLiveQuery } from "dexie-react-hooks";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  FolderOpen, Folder, FileText, ChevronRight, GitBranch, Search, Files, X, Pin, PinOff, Play, Square, Check, Ban, Terminal as TermIcon,
+  FolderOpen, Folder, FolderPlus, FileText, ChevronRight, GitBranch, Search, Files, X, Pin, PinOff, Play, Square, Check, Ban, Terminal as TermIcon,
   RefreshCw, Brain, Bot, MessageSquare, Plus, Loader2, AlertTriangle, ChevronDown, Bug, MessageSquareCode, FlaskConical, Gauge,
-  Upload, GitCommit, Save, Circle, PanelLeft, Maximize2, Minimize2, Image as ImageIcon, Monitor, ArrowUp, PenLine,
-  Globe, Server, ShieldCheck, ListChecks, Coins, Workflow, ScanSearch, Power, Zap, Paperclip, Users, Code2, PanelRight, Cpu, FileCode2, Layers, ShieldAlert, History, Undo2, Map as MapIcon, Hourglass, BookMarked, Pencil,
+  Upload, GitCommit, Save, Circle, PanelLeft, Image as ImageIcon, Monitor, ArrowUp, PenLine,
+  Globe, Server, ShieldCheck, ListChecks, Coins, Workflow, ScanSearch, Power, Paperclip, Users, Code2, PanelRight, Cpu, FileCode2, Layers, ShieldAlert, History, Undo2, Map as MapIcon, Hourglass, BookMarked, Pencil,
+  Copy, ClipboardPaste, Trash2, RotateCw, MessageSquarePlus,
 } from "lucide-react";
 import {
-  useCode, fsApi, git, openFile, openProject, closeTab, newSession, runAgent, stopAgent, decide, quickAction, aiCommitMessage,
+  useCode, fsApi, git, openFile, openProject, closeTab, newSession, stopAgent, decide, rerunCommand, quickAction, aiCommitMessage,
   loadCodePrefs, saveCodePrefs, openDiffTab, rel, loadWorkflows, saveCustomWorkflow, deleteCustomWorkflow, runWorkflow, stopBackground,
   serverUrl, runInput, queueMessage, answerQuestion, reviewPlan, rewind, listSessions, openSession, renameSession, deleteSession, sessionMarkdown,
   type FsEntry, type Item, type TaskStats, type SessionInfo,
 } from "../lib/code";
 import { BUILTIN_COMMANDS, MEMORY_FILE, allowedPrefixes, commandPrefix, customCommands, promptHistory, removeAllowed, type SlashCommand } from "../lib/harness";
 import { api as appApi } from "../lib/api";
+import { copyText } from "../lib/clipboard";
+import { db } from "../lib/db";
 import { useStore } from "../lib/store";
 import { t } from "../lib/i18n";
-import { renderMarkdown } from "../lib/markdown";
 import { CodeEditor, currentText, forgetEditorState } from "../components/code/Editor";
-import { TerminalPanel } from "../components/code/Terminal";
+import { TerminalPanel, type TerminalHandle } from "../components/code/Terminal";
 import { GitDiffView, TextDiff } from "../components/code/Diff";
 import { ModelPill } from "../components/Chat";
+import { Markdown } from "../components/Markdown";
 import { askConfirm, askText } from "../components/dialogs";
 import { ThinkBox } from "../components/ThinkBox";
-import { Chaser, Glide, SegBox } from "../components/ui";
+import { ActivityStatus, Glide, SegBox, Select, type ActivityKind } from "../components/ui";
 import { PcApproval } from "../components/PcApproval";
 import { imageToDataUrl } from "../lib/files";
 
@@ -33,21 +37,25 @@ export function CodePage() {
   const terminal = useCode((s) => s.terminal);
   const [left, setLeft] = useState<"files" | "git" | "search">("files");
   const [recent, setRecent] = useState<string[]>([]);
-  const [showLeft, setShowLeft] = useState(() => localStorage.getItem("niceai-code-left") === "1");
-  // "conversation" view (default): the agent in the middle + session panel; "editor" view: files, editor, agent side by side
+  // Editor mode: files/search/git sidebar; Agent mode: coding chats & projects sidebar
+  const [showLeft, setShowLeft] = useState(() => localStorage.getItem("niceai-code-left") !== "0");
+  const [showAgentLeft, setShowAgentLeft] = useState(() => localStorage.getItem("niceai-code-agent-left") !== "0");
+  // "conversation" view (default): the agent in the middle + sessions/projects on left + session panel on right;
+  // "editor" view: files, editor, agent side by side
   const [focus, setFocus] = useState(() => localStorage.getItem("niceai-code-view") !== "editor");
   const [showSession, setShowSession] = useState(() => localStorage.getItem("niceai-code-session") !== "0");
   const [asWidth, setAsWidth] = useState(() => Number(localStorage.getItem("niceai-code-aswidth")) || 560);
   useEffect(() => {
     try {
       localStorage.setItem("niceai-code-left", showLeft ? "1" : "0");
+      localStorage.setItem("niceai-code-agent-left", showAgentLeft ? "1" : "0");
       localStorage.setItem("niceai-code-aswidth", String(asWidth));
       localStorage.setItem("niceai-code-view", focus ? "conversation" : "editor");
       localStorage.setItem("niceai-code-session", showSession ? "1" : "0");
     } catch {
       /* ignore */
     }
-  }, [showLeft, asWidth, focus, showSession]);
+  }, [showLeft, showAgentLeft, asWidth, focus, showSession]);
 
   // clicking a changed file (session panel / diff) switches to the editor
   useEffect(() => {
@@ -104,10 +112,16 @@ export function CodePage() {
     );
   }
 
+  const leftOpen = focus ? showAgentLeft : showLeft;
+
   return (
     <div className="code">
       <div className="code-bar">
-        <button className={`icon-btn ${showLeft ? "on" : ""}`} title={t("Show/hide files")} onClick={() => setShowLeft(!showLeft)}>
+        <button
+          className={`icon-btn ${leftOpen ? "on" : ""}`}
+          title={focus ? t("Show/hide chats & projects") : t("Show/hide files")}
+          onClick={() => (focus ? setShowAgentLeft(!showAgentLeft) : setShowLeft(!showLeft))}
+        >
           <PanelLeft size={15} />
         </button>
         <button className="btn small ghost" onClick={pick} title={root}>
@@ -134,7 +148,8 @@ export function CodePage() {
         )}
       </div>
       <div className="code-main">
-        {showLeft && (
+        {focus && showAgentLeft && <AgentSidebar root={root} recent={recent} onPick={pick} onRecentChange={setRecent} />}
+        {!focus && showLeft && (
           <div className="code-left">
             <Glide className="left-tabs">
               <button className={left === "files" ? "on" : ""} onClick={() => setLeft("files")} title={t("Files")}>
@@ -157,18 +172,7 @@ export function CodePage() {
         {!focus && (
           <div className="code-center">
             <EditorArea root={root} />
-            {terminal && (
-              <div className="term-wrap">
-                <div className="term-head">
-                  <TermIcon size={13} /> {t("Terminal")}
-                  <span className="grow" />
-                  <button className="icon-btn tiny" onClick={() => useCode.setState({ terminal: false })}>
-                    <X size={13} />
-                  </button>
-                </div>
-                <TerminalPanel cwd={root} />
-              </div>
-            )}
+            {terminal && <TermDock root={root} />}
           </div>
         )}
         {!focus && (
@@ -190,10 +194,193 @@ export function CodePage() {
             onDoubleClick={() => setAsWidth(560)}
           />
         )}
-        <AssistantPanel width={focus ? undefined : asWidth} centered={focus} />
+        {focus ? (
+          <div className="code-agent-col">
+            <AssistantPanel centered />
+            {terminal && <TermDock root={root} />}
+          </div>
+        ) : (
+          <AssistantPanel width={asWidth} />
+        )}
         {focus && showSession && <SessionPanel root={root} onPick={pick} />}
       </div>
     </div>
+  );
+}
+
+/* ---------------- Terminal dock (Editor & Agent modes) ---------------- */
+
+function TermDock({ root }: { root: string }) {
+  const termRef = useRef<TerminalHandle>(null);
+  return (
+    <div className="term-wrap">
+      <div className="term-head">
+        <TermIcon size={13} /> {t("Terminal")}
+        <span className="grow" />
+        <button className="icon-btn tiny" title={`${t("Copy")} (Ctrl+Shift+C)`} onClick={() => termRef.current?.copy()}>
+          <Copy size={12} />
+        </button>
+        <button className="icon-btn tiny" title={`${t("Paste")} (Ctrl+Shift+V)`} onClick={() => termRef.current?.paste()}>
+          <ClipboardPaste size={12} />
+        </button>
+        <button className="icon-btn tiny" title={t("Restart")} onClick={() => termRef.current?.restart()}>
+          <RotateCw size={12} />
+        </button>
+        <button className="icon-btn tiny" title={t("Close")} onClick={() => useCode.setState({ terminal: false })}>
+          <X size={13} />
+        </button>
+      </div>
+      <TerminalPanel ref={termRef} cwd={root} />
+    </div>
+  );
+}
+
+/* ---------------- Agent mode left sidebar (Chats & Projects) ---------------- */
+
+function AgentSidebar({
+  root,
+  recent,
+  onPick,
+  onRecentChange,
+}: {
+  root: string;
+  recent: string[];
+  onPick: () => void;
+  onRecentChange: (r: string[]) => void;
+}) {
+  const sessionId = useCode((s) => s.sessionId);
+  const [q, setQ] = useState("");
+  const allSessions = useLiveQuery(() => db.codeSessions.orderBy("updatedAt").reverse().toArray(), []) ?? [];
+
+  const projects = useMemo(() => {
+    const set = new Set<string>([root, ...recent]);
+    for (const s of allSessions) if (s.root) set.add(s.root);
+    return [...set];
+  }, [root, recent, allSessions]);
+
+  const countFor = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of allSessions) {
+      if (s.root) map.set(s.root, (map.get(s.root) ?? 0) + 1);
+    }
+    return map;
+  }, [allSessions]);
+
+  const sessions = useMemo(() => {
+    const list = allSessions.filter((s) => s.root === root);
+    const ql = q.trim().toLowerCase();
+    return ql ? list.filter((s) => (s.title || "").toLowerCase().includes(ql)) : list;
+  }, [allSessions, root, q]);
+
+  const ago = (ms: number) => {
+    const m = Math.round((Date.now() - ms) / 60000);
+    return m < 1 ? t("now") : m < 60 ? `${m}m` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
+  };
+
+  const removeRecent = (p: string) => {
+    const next = loadCodePrefs().recent.filter((x) => x !== p);
+    saveCodePrefs({ recent: next });
+    onRecentChange(next);
+  };
+
+  return (
+    <aside className="code-left agent-side">
+      <div className="agent-side-top">
+        <button className="btn new-chat" onClick={() => newSession()}>
+          <MessageSquarePlus size={14} /> {t("New session")}
+        </button>
+      </div>
+
+      <div className="agent-sec">
+        <div className="agent-sec-head">
+          <span>{t("Projects")}</span>
+          <span className="grow" />
+          <button className="icon-btn tiny" title={t("Open folder…")} onClick={onPick}>
+            <FolderPlus size={13} />
+          </button>
+        </div>
+        <div className="agent-proj-list">
+          {projects.map((p) => {
+            const active = p === root;
+            const cnt = countFor.get(p) ?? 0;
+            return (
+              <div
+                key={p}
+                className={`chat-row agent-proj-row ${active ? "on" : ""}`}
+                title={p}
+                onClick={() => {
+                  if (!active) openProject(p).then(() => onRecentChange(loadCodePrefs().recent));
+                }}
+              >
+                <Folder size={13} className={active ? "accent-ic" : "muted"} />
+                <span className="ellipsis">{p.split("/").pop() || p}</span>
+                {cnt > 0 && <span className="muted small mono">{cnt}</span>}
+                {!active && (
+                  <button
+                    className="icon-btn tiny hover-only"
+                    title={t("Remove from recent")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeRecent(p);
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="agent-sec agent-chats-sec">
+        <div className="agent-sec-head">
+          <span>{t("Chats")}</span>
+          <span className="muted small mono">{sessions.length}</span>
+        </div>
+        {allSessions.some((s) => s.root === root) && (
+          <div className="side-search agent-search">
+            <Search size={13} />
+            <input placeholder={t("Search chats…")} value={q} onChange={(e) => setQ(e.target.value)} />
+          </div>
+        )}
+        <div className="agent-sess-list">
+          {sessions.map((s) => {
+            const active = s.id === sessionId;
+            const title = s.title || t("Untitled");
+            return (
+              <div key={s.id} className={`chat-row ${active ? "on" : ""}`} title={title} onClick={() => openSession(s.id)}>
+                <MessageSquare size={13} className={active ? "accent-ic" : "muted"} />
+                <span className="ellipsis">{title}</span>
+                <span className="muted small mono agent-ago">{ago(s.updatedAt)}</span>
+                <button
+                  className="icon-btn tiny hover-only"
+                  title={t("Rename")}
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    const v = await askText(t("Session name"), title);
+                    if (v?.trim()) await renameSession(s.id, v);
+                  }}
+                >
+                  <Pencil size={11} />
+                </button>
+                <button
+                  className="icon-btn tiny hover-only"
+                  title={t("Delete")}
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    if (await askConfirm(`${t("Delete session")} "${title}"?`)) await deleteSession(s.id);
+                  }}
+                >
+                  <Trash2 size={11} />
+                </button>
+              </div>
+            );
+          })}
+          {sessions.length === 0 && <div className="muted small pad">{q.trim() ? t("Nothing found") : t("No saved sessions yet")}</div>}
+        </div>
+      </div>
+    </aside>
   );
 }
 
@@ -843,6 +1030,7 @@ function StepGroup({ items }: { items: Extract<Item, { kind: "tool" }>[] }) {
 function AssistantPanel({ width, centered }: { width?: number; centered?: boolean }) {
   const items = useCode((s) => s.items);
   const running = useCode((s) => s.running);
+  const activity = useCode((s) => s.activity);
   const mode = useCode((s) => s.mode);
   const thinking = useCode((s) => s.thinking);
   const pcAccess = useCode((s) => s.pcAccess);
@@ -974,6 +1162,18 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
   const send = () => {
     const v = text.trim();
     if (!v && !images.length) return;
+    if (!running && !v.startsWith("/") && !v.startsWith("#")) {
+      const st = useStore.getState();
+      const readyOrAuto =
+        st.engines.chat?.status === "ready" ||
+        st.engines.chat?.status === "loading" ||
+        !!st.settings.defaultModel ||
+        (st.engines.image && st.engines.image.status !== "off");
+      if (!readyOrAuto) {
+        st.toast(t("Load a model first (top right)."), "error");
+        return;
+      }
+    }
     const imgs = images;
     setText("");
     setImages([]);
@@ -991,10 +1191,12 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
     return c;
   }, [active, sel]);
 
-  const showWorking = running && !items.some((i) => (i.kind === "assistant" && i.streaming) || (i.kind === "tool" && (i.status === "pending" || i.status === "running")));
+  const hasWaitingApproval = items.some((i) => (i.kind === "tool" && i.status === "pending") || (i.kind === "question" && i.status === "pending") || (i.kind === "planreview" && i.status === "pending"));
+  const hasStreamingAssistant = items.some((i) => i.kind === "assistant" && i.streaming);
+  const showWorking = running && !hasWaitingApproval && !hasStreamingAssistant;
 
   return (
-    <div className={`code-assistant ${centered ? "centered" : ""}`} style={width ? { width } : { flex: 1 }}>
+    <div className={`code-assistant ${centered ? "centered" : ""}`} style={width ? { width } : undefined}>
       <div className="as-head">
         <SegBox title="Shift+Tab">
           <button className={mode === "ask" ? "on" : ""} onClick={() => setMode("ask")} title={t("Ask: reads and suggests edits, never runs commands")}>
@@ -1041,9 +1243,12 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
           )}
           {groupRows(items).map((r) => (r.kind === "group" ? <StepGroup key={r.id} items={r.items} /> : <ItemView key={r.it.id} it={r.it} />))}
           {showWorking && (
-            <div className="generating">
-              <Chaser /> {t("Working…")}
-            </div>
+            <ActivityStatus
+              kind={activity?.kind ?? "loading"}
+              label={activity?.label}
+              detail={activity?.detail}
+              started={activity?.started}
+            />
           )}
         </div>
       </div>
@@ -1113,7 +1318,7 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
           </div>
         )}
         <div
-          className="composer panel vt-composer"
+          className="composer panel"
           onDragOver={(e) => {
             e.preventDefault();
             setDragging(true);
@@ -1246,20 +1451,21 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
             <button className={`chip-btn ${pcAccess ? "on" : ""}`} title={t("Let the AI use your whole PC, not just this project (asks for permission)")} onClick={() => useCode.setState({ pcAccess: !pcAccess })}>
               <Monitor size={15} /> <span>PC</span>
             </button>
-            <select
-              className={`select depth-select perm-select ${perm === "auto" ? "warn" : ""}`}
+            <Select
+              className={`depth-select perm-select ${perm === "auto" ? "warn" : ""}`}
+              placement="up"
               value={perm}
               title={t("What the agent may do without asking. Dangerous commands always ask.")}
-              onChange={(e) => {
-                const v = e.target.value as "ask" | "edits" | "auto";
+              options={[
+                { value: "ask", label: t("Ask first") },
+                { value: "edits", label: t("Accept edits") },
+                { value: "auto", label: t("Auto") },
+              ]}
+              onChange={(v) => {
                 useCode.setState({ perm: v });
                 saveCodePrefs({ perm: v });
               }}
-            >
-              <option value="ask">{t("Ask first")}</option>
-              <option value="edits">{t("Accept edits")}</option>
-              <option value="auto">{t("Auto")}</option>
-            </select>
+            />
             <span className="grow" />
             {running && (text.trim() ? (
               <button key="queue" className="send" title={t("Send to the agent at its next step")} onClick={send}>
@@ -1285,11 +1491,18 @@ function AssistantPanel({ width, centered }: { width?: number; centered?: boolea
 function DepthSelect() {
   const depth = useStore((s) => s.settings.thinkDepth);
   return (
-    <select className="select depth-select" value={depth} title={t("Thinking depth")} onChange={(e) => useStore.getState().set({ thinkDepth: e.target.value as "low" | "medium" | "high" })}>
-      <option value="low">{t("Low")}</option>
-      <option value="medium">{t("Medium")}</option>
-      <option value="high">{t("High")}</option>
-    </select>
+    <Select
+      className="depth-select"
+      placement="up"
+      value={depth}
+      title={t("Thinking depth")}
+      options={[
+        { value: "low", label: t("Low") },
+        { value: "medium", label: t("Medium") },
+        { value: "high", label: t("High") },
+      ]}
+      onChange={(v) => useStore.getState().set({ thinkDepth: v })}
+    />
   );
 }
 
@@ -1310,8 +1523,12 @@ function toolIcon(name: string, status: string) {
 }
 
 const ItemView = memo(function ItemView({ it }: { it: Item }) {
+  const root = useCode((s) => s.root);
+  const activity = useCode((s) => (it.kind === "assistant" && it.streaming ? s.activity : null));
   const [open, setOpen] = useState(false);
   const [zoom, setZoom] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedOut, setCopiedOut] = useState(false);
   if (it.kind === "stats") {
     return (
       <div className="as-stats">
@@ -1346,26 +1563,51 @@ const ItemView = memo(function ItemView({ it }: { it: Item }) {
     );
   }
   if (it.kind === "assistant") {
+    const waitingFirst = !!it.streaming && !it.text && !it.reasoning && !it.writing && !it.error;
+    const writingKind: ActivityKind =
+      it.writing?.name === "create_file"
+        ? "cooking"
+        : it.writing?.name === "edit_file" || it.writing?.name === "multi_edit"
+          ? "writing"
+          : it.writing?.name === "run_command" || it.writing?.name === "start_server" || it.writing?.name === "check_project"
+            ? "running"
+            : it.writing?.name === "read_file" || it.writing?.name === "search_code" || it.writing?.name === "find_files" || it.writing?.name === "list_files"
+              ? "searching"
+              : "cooking";
+    const writingLabel =
+      it.writing?.name === "create_file"
+        ? t("Cooking")
+        : it.writing?.name === "edit_file" || it.writing?.name === "multi_edit"
+          ? t("Writing")
+          : it.writing?.name === "run_command" || it.writing?.name === "start_server"
+            ? t("Preparing command…")
+            : writingKind === "searching"
+              ? t("Searching…")
+              : t("Cooking…");
+    const inFence = !!it.text && (it.text.match(/^```/gm)?.length ?? 0) % 2 === 1;
     return (
       <div className="msg assistant as-assistant">
+        {waitingFirst && (
+          <ActivityStatus
+            kind={activity?.kind ?? "loading"}
+            label={activity?.label}
+            detail={activity?.detail}
+            started={activity?.started}
+          />
+        )}
         {it.reasoning && <ThinkBox text={it.reasoning} live={!!it.streaming && !it.text && !it.writing} ms={it.thinkMs} />}
-        {it.text && <div className={`md ${it.streaming && !it.writing ? "streaming" : ""}`} dangerouslySetInnerHTML={{ __html: renderMarkdown(it.text, it.streaming) }} />}
+        {it.text && <Markdown text={it.text} streaming={it.streaming} cwd={root} />}
+        {it.text && it.streaming && !it.writing && (
+          <ActivityStatus kind={inFence ? "cooking" : "writing"} className="compact" />
+        )}
         {it.writing && it.streaming && (
-          <div className="writing">
-            <Chaser />
-            <span>
-              {it.writing.name === "run_command" || it.writing.name === "start_server"
-                ? t("Preparing a command…")
-                : it.writing.name === "create_file" || it.writing.name === "edit_file" || it.writing.name === "multi_edit"
-                  ? t("Writing")
-                  : t("Preparing")}{" "}
-              {it.writing.path && <b className="mono">{it.writing.path}</b>}
-            </span>
-            <span className="muted small">
-              {it.writing.lines > 0 ? `${it.writing.lines} ${t("lines")} · ` : ""}
-              {(it.writing.chars / 1000).toFixed(1)}k {t("chars")}
-            </span>
-          </div>
+          <ActivityStatus
+            kind={writingKind}
+            label={writingLabel}
+            detail={it.writing.path ? <b className="mono">{it.writing.path}</b> : undefined}
+            meta={`${it.writing.lines > 0 ? `${it.writing.lines} ${t("lines")} · ` : ""}${(it.writing.chars / 1000).toFixed(1)}k ${t("chars")}`}
+            className="writing-pill"
+          />
         )}
         {it.error && (
           <div className="msg-error">
@@ -1404,6 +1646,7 @@ const ItemView = memo(function ItemView({ it }: { it: Item }) {
   }
   if (it.command !== undefined || it.name === "run_command") {
     const verb = it.ask ?? "Run";
+    const cmdStr = it.command ?? String(it.args.command ?? "");
     return (
       <div id={`item-${it.id}`} className={`as-tool cmd st-${it.status} ${it.sub ? "sub" : ""} ${it.danger ? "danger" : ""}`}>
         {it.danger && it.status === "pending" && (
@@ -1413,10 +1656,23 @@ const ItemView = memo(function ItemView({ it }: { it: Item }) {
         )}
         <div className="tool-head static">
           {verb === "Open" ? <Globe size={13} /> : verb === "Start" ? <Server size={13} /> : it.name === "check_project" ? <ShieldCheck size={13} /> : <TermIcon size={13} />}
-          <code className="ellipsis mono small cmd-text" title={it.command}>
-            {it.status === "pending" || it.name === "run_command" ? (it.command ?? String(it.args.command ?? "")) : it.summary}
+          <code className="ellipsis mono small cmd-text" title={cmdStr}>
+            {it.status === "pending" || it.name === "run_command" ? cmdStr : it.summary}
           </code>
           <span className="grow" />
+          {cmdStr && (
+            <button
+              className="icon-btn tiny"
+              title={t("Copy")}
+              onClick={() => {
+                void copyText(cmdStr);
+                setCopiedCmd(true);
+                setTimeout(() => setCopiedCmd(false), 1200);
+              }}
+            >
+              {copiedCmd ? <Check size={12} /> : <Copy size={12} />}
+            </button>
+          )}
           {it.exitCode !== undefined && it.status !== "pending" && <span className={`tag ${it.exitCode === 0 ? "ok" : ""}`}>{it.exitCode === 0 ? "OK" : `exit ${it.exitCode ?? "?"}`}</span>}
           {pending ? (
             <>
@@ -1425,7 +1681,7 @@ const ItemView = memo(function ItemView({ it }: { it: Item }) {
               </button>
               {it.allowable && (
                 <button className="btn small ghost" title={t("Run it, and never ask again for commands starting like this in this project")} onClick={() => decide(it.id, true, true)}>
-                  {t("Always allow")} <code>{commandPrefix(it.command ?? "")}</code>
+                  {t("Always allow")} <code>{commandPrefix(cmdStr)}</code>
                 </button>
               )}
               <button className={`btn small ${it.danger ? "danger" : "primary"}`} onClick={() => decide(it.id, true)}>
@@ -1433,16 +1689,38 @@ const ItemView = memo(function ItemView({ it }: { it: Item }) {
               </button>
             </>
           ) : (
-            <StatusTag s={it.status} />
+            <>
+              {it.status !== "running" && cmdStr && it.name === "run_command" && (
+                <button className="icon-btn tiny" title={t("Run")} onClick={() => rerunCommand(it.id)}>
+                  <Play size={12} />
+                </button>
+              )}
+              <StatusTag s={it.status} />
+            </>
           )}
         </div>
         {it.image && <img className={`tool-shot ${zoom ? "zoom" : ""}`} src={it.image} onClick={() => setZoom(!zoom)} />}
         {it.output !== undefined && (
           <>
-            <button className="tool-head" onClick={() => setOpen(!open)}>
+            <div className="tool-head cmd-out-head" onClick={() => setOpen(!open)}>
               <span className="muted small">{t("Output")}</span>
+              <span className="grow" />
+              {it.output && (
+                <button
+                  className="icon-btn tiny"
+                  title={t("Copy")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void copyText(it.output ?? "");
+                    setCopiedOut(true);
+                    setTimeout(() => setCopiedOut(false), 1200);
+                  }}
+                >
+                  {copiedOut ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+              )}
               <ChevronDown size={12} className={`chev ${open ? "open" : ""}`} />
-            </button>
+            </div>
             {open && <pre className="tool-result">{it.output || "(no output)"}</pre>}
           </>
         )}
@@ -1547,6 +1825,7 @@ function QuestionCard({ it }: { it: Extract<Item, { kind: "question" }> }) {
 const CircleHelpIcon = () => <MessageSquare size={14} className="qc-icon" />;
 
 function PlanCard2({ it }: { it: Extract<Item, { kind: "planreview" }> }) {
+  const root = useCode((s) => s.root);
   const [fb, setFb] = useState<string | null>(null);
   const pending = it.status === "pending";
   return (
@@ -1557,7 +1836,7 @@ function PlanCard2({ it }: { it: Extract<Item, { kind: "planreview" }> }) {
         {it.status === "approved" && <span className="tag ok">{t("approved")}</span>}
         {it.status === "rejected" && <span className="tag">{t("sent back")}</span>}
       </div>
-      <div className="md pr-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(it.plan) }} />
+      <Markdown text={it.plan} cwd={root} className="pr-body" />
       {it.feedback && <div className="pr-feedback muted small">↳ {it.feedback}</div>}
       {pending && (
         <div className="pr-actions">

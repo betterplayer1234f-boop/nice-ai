@@ -72,6 +72,93 @@ fn open_path(path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn clipboard_write(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let candidates: Vec<(&str, &[&str])> = if is_wayland {
+            vec![
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        } else {
+            vec![
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+                ("wl-copy", &[]),
+            ]
+        };
+        let mut last_err = String::from("no clipboard tool found (install wl-clipboard or xclip)");
+        for (prog, args) in candidates {
+            match Command::new(prog)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    match child.wait() {
+                        Ok(st) if st.success() => return Ok(()),
+                        Ok(st) => last_err = format!("{prog} exited with {st}"),
+                        Err(e) => last_err = format!("{prog}: {e}"),
+                    }
+                }
+                Err(e) => last_err = format!("{prog}: {e}"),
+            }
+        }
+        Err(last_err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clipboard_read() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::process::Command;
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let candidates: Vec<(&str, &[&str])> = if is_wayland {
+            vec![
+                ("wl-paste", &["--no-newline"]),
+                ("xclip", &["-o", "-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--output"]),
+            ]
+        } else {
+            vec![
+                ("xclip", &["-o", "-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--output"]),
+                ("wl-paste", &["--no-newline"]),
+            ]
+        };
+        let mut last_err = String::from("no clipboard tool found (install wl-clipboard or xclip)");
+        for (prog, args) in candidates {
+            match Command::new(prog).args(args).output() {
+                Ok(out) => {
+                    if out.status.success() {
+                        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+                    }
+                    let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+                    if err.contains("nothing is copied") || err.contains("empty") || err.contains("no selection") || err.contains("target string not available") {
+                        return Ok(String::new());
+                    }
+                    last_err = format!("{prog}: {}", String::from_utf8_lossy(&out.stderr).trim());
+                }
+                Err(e) => last_err = format!("{prog}: {e}"),
+            }
+        }
+        Err(last_err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // GPU rendering stays ON (the DMA-BUF renderer). Forcing it off made WebKit draw on the CPU (~2 fps).
@@ -115,6 +202,8 @@ pub fn run() {
             path_exists,
             disk_free,
             open_path,
+            clipboard_write,
+            clipboard_read,
             audio::rec_start,
             audio::rec_stop,
             audio::rec_cancel,
@@ -156,6 +245,7 @@ pub fn run() {
             pc::pc_input,
             create::sd_info,
             create::sd_start,
+            create::sd_scan_models,
             create::sd_http,
             create::sd_save,
             create::file_data_url,

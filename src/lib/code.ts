@@ -139,6 +139,13 @@ interface ApiMsg {
   tool_call_id?: string;
 }
 
+export interface CodeActivity {
+  kind: "loading" | "thinking" | "cooking" | "writing" | "searching" | "running" | "compacting";
+  label?: string;
+  detail?: string;
+  started: number;
+}
+
 interface CodeState {
   root: string | null;
   tabs: Tab[];
@@ -159,6 +166,8 @@ interface CodeState {
   items: Item[];
   api: ApiMsg[];
   running: boolean;
+  /** live contextual status shown while the agent is working */
+  activity: CodeActivity | null;
   terminal: boolean;
   gitTick: number;
   treeTick: number;
@@ -186,6 +195,7 @@ export const useCode = create<CodeState>((set) => ({
   items: [],
   api: [],
   running: false,
+  activity: null,
   terminal: false,
   gitTick: 0,
   treeTick: 0,
@@ -247,11 +257,31 @@ export async function listSessions(root: string): Promise<SessionInfo[]> {
     .map((r) => ({ id: r.id, title: r.title || sessionTitleOf(r.items as Item[]) || "Untitled", updatedAt: r.updatedAt, messages: (r.items as Item[]).filter((i) => i.kind === "user").length }));
 }
 
+/** Keep the system prompt's project file list stable within a session so llama-server's KV prompt cache hits across turns. */
+let cachedTree: { sessionId: string; root: string; lines: string[] } | null = null;
+let cachedBrowserBinary: boolean | null = null;
+
+function setActivity(kind: CodeActivity["kind"], detail?: string, label?: string) {
+  useCode.setState((s) => {
+    const started = s.activity?.kind === kind ? s.activity.started : Date.now();
+    return { activity: { kind, label, detail, started } };
+  });
+}
+
+function toolActivityKind(name: string): CodeActivity["kind"] {
+  if (name === "create_file") return "cooking";
+  if (name === "edit_file" || name === "multi_edit") return "writing";
+  if (name === "run_command" || name === "check_project" || name === "start_server" || name === "stop_server" || name.startsWith("browser_")) return "running";
+  if (name === "read_file" || name === "list_files" || name === "find_files" || name === "search_code" || name === "file_outline" || name === "web_search" || name === "fetch_url" || name === "git_diff" || name === "git_status" || name === "git_log") return "searching";
+  return "cooking";
+}
+
 export async function openSession(id: string) {
   const st = useCode.getState();
   if (st.running) stopAgent();
+  cachedTree = null;
   const sess = await db.codeSessions.get(id).catch(() => undefined);
-  useCode.setState({ sessionId: id, sessionTitle: sess?.title ?? "", items: (sess?.items as Item[]) ?? [], api: (sess?.api as ApiMsg[]) ?? [], plan: [], taskStats: null, queue: [] });
+  useCode.setState({ sessionId: id, sessionTitle: sess?.title ?? "", items: (sess?.items as Item[]) ?? [], api: (sess?.api as ApiMsg[]) ?? [], plan: [], taskStats: null, queue: [], activity: null });
 }
 
 export async function renameSession(id: string, title: string) {
@@ -267,10 +297,11 @@ export async function deleteSession(id: string) {
 export async function openProject(root: string) {
   const st = useCode.getState();
   if (st.running) stopAgent();
+  cachedTree = null;
   const prefs = loadCodePrefs();
   const recent = [root, ...prefs.recent.filter((r) => r !== root)].slice(0, 8);
   saveCodePrefs({ root, recent });
-  useCode.setState({ root, tabs: [], active: null, pinned: [], selection: null, gitTick: Date.now(), treeTick: Date.now(), perm: prefs.perm });
+  useCode.setState({ root, tabs: [], active: null, pinned: [], selection: null, gitTick: Date.now(), treeTick: Date.now(), perm: prefs.perm, activity: null });
   const last = (await listSessions(root))[0];
   if (last) await openSession(last.id);
   else useCode.setState({ sessionId: uid(), sessionTitle: "", items: [], api: [], plan: [], taskStats: null, queue: [] });
@@ -280,7 +311,8 @@ export async function openProject(root: string) {
 export function newSession() {
   if (useCode.getState().running) stopAgent();
   seen.clear();
-  useCode.setState({ sessionId: uid(), sessionTitle: "", items: [], api: [], plan: [], taskStats: null, queue: [] });
+  cachedTree = null;
+  useCode.setState({ sessionId: uid(), sessionTitle: "", items: [], api: [], plan: [], taskStats: null, queue: [], activity: null });
 }
 
 /** The session as a Markdown document. */
@@ -640,8 +672,41 @@ function needsYou(title: string, body: string) {
 }
 
 export function decide(itemId: string, ok: boolean, always = false) {
-  waiting.get(itemId)?.({ ok, always });
-  waiting.delete(itemId);
+  const resolver = waiting.get(itemId);
+  if (resolver) {
+    resolver({ ok, always });
+    waiting.delete(itemId);
+    return;
+  }
+  // Fallback: if the session was reloaded while a tool was pending, handle directly
+  const st = useCode.getState();
+  const it = st.items.find((i) => i.id === itemId);
+  if (!it || it.kind !== "tool") return;
+  if (!ok) {
+    patchItem(itemId, { status: it.diff ? "rejected" : "skipped" });
+    return;
+  }
+  if (it.command !== undefined || it.name === "run_command") {
+    void rerunCommand(itemId);
+  }
+}
+
+/** Run (or re-run) a command tool card directly in the project folder. */
+export async function rerunCommand(itemId: string) {
+  const st = useCode.getState();
+  const it = st.items.find((i) => i.id === itemId);
+  if (!it || it.kind !== "tool" || !st.root) return;
+  const cmd = it.command ?? String(it.args?.command ?? "");
+  if (!cmd.trim()) return;
+  patchItem(itemId, { status: "running" });
+  try {
+    const r = await fsApi.shell(st.root, cmd, 180);
+    const out = tail(stripAnsi(r.output), 8000);
+    patchItem(itemId, { status: r.code === 0 && !r.timed_out ? "done" : "error", output: out, exitCode: r.code });
+    useCode.setState({ gitTick: Date.now(), treeTick: Date.now() });
+  } catch (e) {
+    patchItem(itemId, { status: "error", output: String(e), exitCode: 1 });
+  }
 }
 function awaitDecision(itemId: string): Promise<{ ok: boolean; always?: boolean }> {
   return new Promise((resolve) => waiting.set(itemId, resolve));
@@ -1194,7 +1259,7 @@ async function execTool(root: string, name: string, args: Record<string, unknown
         patchItem(pid, { status: "approved" } as Partial<Item>);
         useCode.setState({ mode: "agent" });
         saveCodePrefs({ mode: "agent" });
-        return "The user APPROVED the plan. You are now in agent mode and can edit files and run commands. Write the steps with update_plan, then implement the plan step by step and verify it.";
+        return "The user APPROVED the plan. You are now in agent mode with ALL tools: create_file / edit_file / multi_edit, run_command, check_project, start_server (dev servers — start them yourself, don't ask the user), browser_open / browser_screenshot / browser_click / browser_type / browser_eval / browser_console, git tools. Write the steps with update_plan, then implement the plan step by step and verify it.";
       }
       patchItem(pid, { status: "rejected", feedback: r.answer ?? "" } as Partial<Item>);
       return `The user wants changes to the plan: ${r.answer || "(no details)"}\nStay in plan mode: research more if needed, then call exit_plan_mode with the revised plan.`;
@@ -1253,7 +1318,16 @@ async function execTool(root: string, name: string, args: Record<string, unknown
 
 async function systemPrompt(root: string): Promise<string> {
   const st = useCode.getState();
-  const tree = await fsApi.tree(root, 300).catch(() => [] as string[]);
+  const reuseTree = cachedTree && cachedTree.sessionId === st.sessionId && cachedTree.root === root;
+  const [tree, mem] = await Promise.all([
+    reuseTree
+      ? Promise.resolve(cachedTree!.lines)
+      : fsApi
+          .tree(root, 300)
+          .then((lines) => ((cachedTree = { sessionId: st.sessionId, root, lines }), lines))
+          .catch(() => [] as string[]),
+    projectMemory(root).catch(() => ({ text: "", files: [] as string[] })),
+  ]);
   let s = `You are an expert software engineer working inside the user's project.
 Project folder: ${root}
 
@@ -1294,11 +1368,10 @@ ${tree.join("\n")}`;
   }
   if (ctx.length) s += `\n\nFiles the user pinned for you:\n${ctx.join("\n\n")}`;
   if (st.pcAccess) s += pcSystemPrompt() + "\nThe project tools (read_file, edit_file …) work inside the project; the pc_* tools work anywhere on the PC.";
-  const mem = await projectMemory(root).catch(() => ({ text: "", files: [] as string[] }));
   if (mem.text) s += `\n\nThe project's instructions for AI agents (follow them; they override your defaults):\n${mem.text}`;
   s += `\n\nAsking: when the request is ambiguous or a decision is really the user's (approach, library, look, scope), call ask_user with 2-4 options instead of guessing. Don't ask what you can find out from the code. Messages marked "sent while you were working" come from the user mid-task — follow them.`;
   if (st.mode === "plan")
-    s += `\n\nPLAN MODE IS ON. You must NOT change anything: no edits, no commands. Research the code (read, search, outline, git, web), ask the user about real decisions with ask_user, then call exit_plan_mode with a clear markdown plan: goal, the files you will change and how, the steps, and how you will verify the result. Keep the plan concrete and short.`;
+    s += `\n\nPLAN MODE IS ON. You must NOT change anything: no edits, no commands. After the user approves your plan you get all agent tools — create_file, edit_file, multi_edit, run_command, check_project, start_server, browser_open, browser_screenshot, browser_click, browser_type, browser_eval, browser_console, git_commit — so plan with them (you start servers and check pages yourself; never plan to ask the user to run something). Research the code (read, search, outline, git, web), ask the user about real decisions with ask_user, then call exit_plan_mode with a clear markdown plan: goal, the files you will change and how, the steps, and how you will verify the result. Keep the plan concrete and short.`;
   return s;
 }
 
@@ -1668,14 +1741,38 @@ export function stopAgent() {
 export async function runAgent(userText: string, contextNote?: string[], images: string[] = []) {
   const st = useCode.getState();
   const app = useStore.getState();
-  let base = app.baseUrl("chat");
   if (!st.root) return;
-  if (!base && (await backToChat())) base = useStore.getState().baseUrl("chat");
-  if (!base) {
-    app.toast(app.settings.lang === "de" ? "Lade zuerst ein Modell." : "Load a model first.", "error");
-    return;
-  }
   if (st.running) return;
+  let base = app.baseUrl("chat");
+  if (!base) {
+    // If a model is currently loading or can be switched back automatically, show live feedback immediately!
+    const chatEng = app.engines.chat;
+    const canWait = chatEng?.status === "loading" || !!app.settings.defaultModel || (app.engines.image && app.engines.image.status !== "off");
+    if (!canWait) {
+      app.toast(app.settings.lang === "de" ? "Lade zuerst ein Modell (oben rechts)." : "Load a model first (top right).", "error");
+      return;
+    }
+    useCode.setState({ running: true });
+    setActivity("loading", undefined, app.settings.lang === "de" ? "Modell wird geladen…" : "Loading model…");
+    try {
+      if (chatEng?.status === "loading") {
+        // Wait for the in-progress model load to finish instead of failing silently
+        const tWait = Date.now();
+        while (useStore.getState().engines.chat?.status === "loading" && Date.now() - tWait < 300_000) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      } else {
+        await backToChat();
+      }
+      base = useStore.getState().baseUrl("chat");
+    } finally {
+      if (!base) useCode.setState({ running: false, activity: null });
+    }
+    if (!base) {
+      app.toast(app.settings.lang === "de" ? "Lade zuerst ein Modell (oben rechts)." : "Load a model first (top right).", "error");
+      return;
+    }
+  }
   const root = st.root;
 
   // context: active file + selection
@@ -1717,10 +1814,14 @@ export async function runAgent(userText: string, contextNote?: string[], images:
     useCode.setState({ taskStats: { ...stats } });
   };
   useCode.setState({ running: true, api, plan: [], taskStats: { ...stats } });
+  setActivity("loading");
   currentUsage = addUsage;
   ctrl = new AbortController();
 
-  const hasBrowser = !!(await browserStatus().catch(() => null))?.binary;
+  if (cachedBrowserBinary === null) {
+    cachedBrowserBinary = !!(await browserStatus().catch(() => null))?.binary;
+  }
+  const hasBrowser = cachedBrowserBinary;
   const [checkTool, findTool, multiEditTool, planTool] = WORKFLOW_TOOLS;
   const lookTools = BROWSER_TOOLS.filter((t) => ["browser_open", "browser_read", "browser_screenshot", "browser_console"].includes(t.function.name));
   /** Tools for the current mode: plan = read-only research + questions + exit_plan_mode; ask = no commands; agent = everything. */
@@ -1756,6 +1857,7 @@ export async function runAgent(userText: string, contextNote?: string[], images:
     let taskIdx = st.api.length;
     /** Summarize older steps; returns false when it could not free memory. */
     const compactNow2 = async (before: number): Promise<boolean> => {
+      setActivity("compacting");
       const tid = uid();
       pushItem({ kind: "tool", id: tid, name: "compact", args: {}, status: "running", summary: `Memory ${Math.round((before / nCtx) * 100)}% full — summarizing earlier steps…` });
       try {
@@ -1805,6 +1907,7 @@ export async function runAgent(userText: string, contextNote?: string[], images:
       if ((round > 0 || taskIdx > 0) && (used2 > nCtx * COMPACT_AT || used2 + answerRoom() > nCtx)) await compactNow2(used2);
       trimHistory(api, nCtx - Math.round(sys.length / 3.2));
       const aid = uid();
+      setActivity("loading");
       pushItem({ kind: "assistant", id: aid, text: "", reasoning: "", streaming: true });
       let last = 0;
       let lastTool = 0;
@@ -1837,11 +1940,14 @@ export async function runAgent(userText: string, contextNote?: string[], images:
           },
           roundCtrl.signal,
           (c, rs) => {
+            const firstToken = !lastText && !lastReasoning;
             lastText = c;
             lastReasoning = rs;
             if (c && !thinkEnd) thinkEnd = performance.now();
+            if (c) setActivity("writing");
+            else if (rs) setActivity("thinking");
             const now = performance.now();
-            if (now - last < 90) return;
+            if (!firstToken && now - last < 90) return;
             last = now;
             if (!looped && (isLooping(rs) || isLooping(c, 5))) {
               looped = true;
@@ -1851,12 +1957,13 @@ export async function runAgent(userText: string, contextNote?: string[], images:
           },
           (calls) => {
             if (!thinkEnd) thinkEnd = performance.now();
-            const now = performance.now();
-            if (now - lastTool < 250) return;
-            lastTool = now;
             const c = calls[calls.length - 1];
             if (!c) return;
             const path = c.arguments.match(/"path"\s*:\s*"((?:[^"\\]|\\.)*)"/)?.[1];
+            setActivity(toolActivityKind(c.name), path);
+            const now = performance.now();
+            if (lastTool > 0 && now - lastTool < 120) return;
+            lastTool = now;
             const writing = { name: c.name, path, chars: c.arguments.length, lines: (c.arguments.match(/\\n/g) ?? []).length };
             useCode.setState((s) => ({ items: s.items.map((i) => (i.id === aid ? { ...i, writing } : i)) as Item[] }));
           },
@@ -1946,6 +2053,7 @@ export async function runAgent(userText: string, contextNote?: string[], images:
           continue;
         }
         const tid = uid();
+        setActivity(toolActivityKind(tc.name), typeof args.path === "string" ? args.path : typeof args.command === "string" ? args.command.slice(0, 60) : undefined);
         pushItem({ kind: "tool", id: tid, name: tc.name, args, status: "running", summary: tc.name });
         let result: string;
         // action-loop guard: the same read/search 3x in one task means the agent is going in circles
@@ -2008,7 +2116,7 @@ export async function runAgent(userText: string, contextNote?: string[], images:
     currentUsage = null;
     stats.ms = performance.now() - taskStart;
     if (stats.steps) pushItem({ kind: "stats", id: uid(), stats: { ...stats } });
-    useCode.setState((s) => ({ running: false, api: [...api], items: s.items.map((i) => (i.kind === "assistant" && i.streaming ? { ...i, streaming: false } : i)) }));
+    useCode.setState((s) => ({ running: false, activity: null, api: [...api], items: s.items.map((i) => (i.kind === "assistant" && i.streaming ? { ...i, streaming: false } : i)) }));
     ctrl = null;
     persistSession();
   }
@@ -2240,18 +2348,20 @@ export async function runInput(raw: string, images: string[] = []): Promise<void
     }
   }
 
-  // @file mentions: attach those files
-  const files = new Set(await fsApi.tree(root, 20000).catch(() => [] as string[]));
-  const paths = mentionedPaths(text, files);
-  if (paths.length) {
-    const blocks: string[] = [];
-    for (const p of paths.slice(0, 8)) {
-      const c = await fsApi.read(root, p).catch(() => null);
-      if (c === null) continue;
-      seen.set(p, c);
-      blocks.push(`<file path="${p}">\n${c.length > 24000 ? c.slice(0, 24000) + "\n…(truncated — use read_file for the rest)" : c}\n</file>`);
+  // @file mentions: attach those files (only scan disk when '@' is actually present!)
+  if (text.includes("@")) {
+    const files = new Set(await fsApi.tree(root, 20000).catch(() => [] as string[]));
+    const paths = mentionedPaths(text, files);
+    if (paths.length) {
+      const blocks: string[] = [];
+      for (const p of paths.slice(0, 8)) {
+        const c = await fsApi.read(root, p).catch(() => null);
+        if (c === null) continue;
+        seen.set(p, c);
+        blocks.push(`<file path="${p}">\n${c.length > 24000 ? c.slice(0, 24000) + "\n…(truncated — use read_file for the rest)" : c}\n</file>`);
+      }
+      return runAgentWithDisplay(`${text}\n\nAttached files:\n${blocks.join("\n\n")}`, text, paths.map((p) => `@${p}`), images);
     }
-    return runAgentWithDisplay(`${text}\n\nAttached files:\n${blocks.join("\n\n")}`, text, paths.map((p) => `@${p}`), images);
   }
   return runAgent(text, undefined, images);
 }

@@ -7,9 +7,10 @@ import { api, fmtBytes, fmtGB, type LocalModel } from "../lib/api";
 import { defaultModelConfig, useStore } from "../lib/store";
 import { autoTune, estimateFit, modelLabel, quantOf, recommend, type QuantFile } from "../lib/fit";
 import { speedPair } from "../components/Chat";
-import { CREATE_MODELS, useCreate } from "../lib/create";
+import { allCreateModels, useCreate } from "../lib/create";
+import { copyText } from "../lib/clipboard";
 import { t } from "../lib/i18n";
-import { Empty, Glide, Meter, Modal, Seg, Slider, Sparkline, Toggle } from "../components/ui";
+import { Empty, Glide, Meter, Modal, Seg, Select, Slider, Sparkline, Toggle } from "../components/ui";
 import { askConfirm } from "../components/dialogs";
 
 type Tab = "local" | "discover" | "downloads" | "addons" | "monitor";
@@ -102,7 +103,9 @@ function LocalTab({ goDiscover }: { goDiscover: () => void }) {
       <div className="cards">
         {llms.map((m) => {
           const saved = { ...defaultModelConfig(), ...configs[m.path] };
-          const cfg = { ...saved, ctx: saved.ctx || autoTune(m.meta, m.size, useStore.getState().stats?.gpu?.mem_total ?? 0).ctx };
+          const stSnap = useStore.getState();
+          const tuneM = autoTune(m.meta, m.size, stSnap.stats?.gpu?.mem_total ?? 0, stSnap.settings.vramReserve, stSnap.stats?.cpu_threads ?? 0);
+          const cfg = { ...saved, ctx: saved.ctx || tuneM.ctx };
           const active = chat?.model === m.path;
           const st = active ? chat?.status : "off";
           return (
@@ -202,13 +205,34 @@ function LocalTab({ goDiscover }: { goDiscover: () => void }) {
 
 function ModelConfigModal({ model, onClose }: { model: LocalModel; onClose: () => void }) {
   const saved = { ...defaultModelConfig(), ...useStore((s) => s.settings.modelConfigs[model.path]) };
-  const cfg = { ...saved, ctx: saved.ctx || autoTune(model.meta, model.size, useStore.getState().stats?.gpu?.mem_total ?? 0).ctx };
+  const st = useStore.getState();
+  const vramTotal = st.stats?.gpu?.mem_total ?? 0;
+  const cpuThreads = st.stats?.cpu_threads ?? 0;
+  const reserve = saved.fitMargin || st.settings.vramReserve;
+  const mmprojActive = saved.mmproj === null ? !!model.mmproj : !!saved.mmproj;
+  const tuneAuto = autoTune(model.meta, model.size, vramTotal, reserve, cpuThreads, {
+    forceMtp: saved.spec === "draft-mtp",
+    mmprojOnGpu: mmprojActive && !saved.mmprojCpu,
+    kvK: saved.cacheK,
+    kvV: saved.cacheV,
+  });
+  const cfg = { ...saved, ctx: saved.ctx || tuneAuto.ctx };
+  const tune = saved.ctx
+    ? autoTune(model.meta, model.size, vramTotal, reserve, cpuThreads, {
+        targetCtx: saved.ctx,
+        forceMtp: saved.spec === "draft-mtp",
+        mmprojOnGpu: mmprojActive && !saved.mmprojCpu,
+        kvK: saved.cacheK,
+        kvV: saved.cacheV,
+      })
+    : tuneAuto;
   const setCfg = (p: Partial<typeof cfg>) => useStore.getState().setModelConfig(model.path, p);
   const models = useStore((s) => s.localModels);
   const mmprojs = models.filter((m) => m.kind === "mmproj");
   const chat = useStore((s) => s.engines.chat);
   const maxCtx = model.meta?.context_length || 131072;
   const KV = ["auto", "f16", "q8_0", "q5_1", "q4_0"];
+  const ctxPresets = [65536, 131072, 262144, 524288].filter((c) => c <= maxCtx);
   return (
     <Modal title={`${t("Model settings")} – ${model.file}`} onClose={onClose} wide>
       <div className="grid2">
@@ -222,7 +246,26 @@ function ModelConfigModal({ model, onClose }: { model: LocalModel; onClose: () =
             onChange={(v) => setCfg({ ctx: v })}
             fmt={(v) => `${Math.round(v / 1024)}k tokens ≈ ${Math.round((v * 0.75) / 1000)}k ${t("words")}`}
           />
-          <FitBadge size={model.size} meta={model.meta} ctx={cfg.ctx} cacheK={cfg.cacheK} cacheV={cfg.cacheV} />
+          {ctxPresets.length > 0 && (
+            <div className="chips" style={{ marginTop: 6, marginBottom: 6 }}>
+              <button className={`chip ${saved.ctx === 0 ? "on" : ""}`} onClick={() => setCfg({ ctx: 0 })}>
+                {t("Auto")} ({Math.round(tuneAuto.ctx / 1024)}k)
+              </button>
+              {ctxPresets.map((c) => (
+                <button key={c} className={`chip ${saved.ctx === c ? "on" : ""}`} onClick={() => setCfg({ ctx: c })}>
+                  {Math.round(c / 1024)}k
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="row gap wrap" style={{ alignItems: "center" }}>
+            <FitBadge size={model.size} meta={model.meta} ctx={cfg.ctx} cacheK={cfg.cacheK === "auto" ? tune.kvK : cfg.cacheK} cacheV={cfg.cacheV === "auto" ? tune.kvV : cfg.cacheV} />
+            {tune.cpuMoe && cfg.gpuLayers === "auto" && tune.moeCacheMib > 0 && (
+              <span className="tag accent">
+                MoE GPU cache: {(tune.moeCacheMib / 1024).toFixed(1)} GB
+              </span>
+            )}
+          </div>
         </div>
         <div className="field">
           <label>{t("GPU layers")}</label>
@@ -243,16 +286,8 @@ function ModelConfigModal({ model, onClose }: { model: LocalModel; onClose: () =
         <div className="field">
           <label>{t("KV cache precision (K / V)")}</label>
           <div className="row gap">
-            <select className="select" value={cfg.cacheK} onChange={(e) => setCfg({ cacheK: e.target.value })}>
-              {KV.map((k) => (
-                <option key={k}>{k}</option>
-              ))}
-            </select>
-            <select className="select" value={cfg.cacheV} onChange={(e) => setCfg({ cacheV: e.target.value })}>
-              {KV.map((k) => (
-                <option key={k}>{k}</option>
-              ))}
-            </select>
+            <Select value={cfg.cacheK} options={KV.map((k) => ({ value: k, label: k }))} onChange={(v) => setCfg({ cacheK: v })} />
+            <Select value={cfg.cacheV} options={KV.map((k) => ({ value: k, label: k }))} onChange={(v) => setCfg({ cacheV: v })} />
           </div>
           <p className="muted small">{t("q8_0 halves cache memory with almost no quality loss.")}</p>
         </div>
@@ -262,24 +297,28 @@ function ModelConfigModal({ model, onClose }: { model: LocalModel; onClose: () =
         </div>
         <div className="field">
           <label>{t("Vision projector (mmproj)")}</label>
-          <select className="select" value={cfg.mmproj === null ? "__auto" : cfg.mmproj} onChange={(e) => setCfg({ mmproj: e.target.value === "__auto" ? null : e.target.value })}>
-            <option value="__auto">{t("Auto")} {model.mmproj ? `(${model.mmproj.split("/").pop()})` : `(${t("none found")})`}</option>
-            <option value="">{t("Off – saves ~1 GB VRAM")}</option>
-            {mmprojs.map((m) => (
-              <option key={m.path} value={m.path}>
-                {m.file}
-              </option>
-            ))}
-          </select>
+          <Select
+            value={cfg.mmproj === null ? "__auto" : cfg.mmproj}
+            options={[
+              { value: "__auto", label: `${t("Auto")} ${model.mmproj ? `(${model.mmproj.split("/").pop()})` : `(${t("none found")})`}` },
+              { value: "", label: t("Off – saves ~1 GB VRAM") },
+              ...mmprojs.map((m) => ({ value: m.path, label: m.file })),
+            ]}
+            onChange={(v) => setCfg({ mmproj: v === "__auto" ? null : v })}
+          />
         </div>
         <div className="field">
           <label>{t("Speculative decoding")}</label>
-          <select className="select" value={cfg.spec} onChange={(e) => setCfg({ spec: e.target.value })}>
-            <option value="auto">{t("Auto (MTP when the model has it)")}{model.meta?.nextn_layers || model.mtp ? " ✓" : ""}</option>
-            <option value="none">{t("Off")}</option>
-            <option value="draft-mtp">MTP</option>
-            <option value="ngram-mod">{t("N-gram (faster when repeating text/code)")}</option>
-          </select>
+          <Select
+            value={cfg.spec}
+            options={[
+              { value: "auto", label: `${t("Auto (MTP when the model has it)")}${model.meta?.nextn_layers || model.mtp ? " ✓" : ""}` },
+              { value: "none", label: t("Off") },
+              { value: "draft-mtp", label: "MTP" },
+              { value: "ngram-mod", label: t("N-gram (faster when repeating text/code)") },
+            ]}
+            onChange={(v) => setCfg({ spec: v })}
+          />
           <Slider label={t("Draft tokens (0 = default)")} value={cfg.draftMax} min={0} max={6} step={1} onChange={(v) => setCfg({ draftMax: v })} />
         </div>
         <Slider label={t("CPU threads (0 = auto)")} value={cfg.threads} min={0} max={useStore.getState().stats?.cpu_threads ?? 16} step={1} onChange={(v) => setCfg({ threads: v })} />
@@ -688,7 +727,7 @@ function MonitorTab() {
   const base = `http://${host}:${settings.apiPort}/v1`;
   const curl = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json"${settings.apiKey ? ` \\\n  -H "Authorization: Bearer ${settings.apiKey}"` : ""} \\\n  -d '{"messages":[{"role":"user","content":"Hello!"}]}'`;
   const copy = (s: string, k: string) => {
-    navigator.clipboard.writeText(s);
+    void copyText(s);
     setCopied(k);
     setTimeout(() => setCopied(""), 1200);
   };
@@ -805,11 +844,14 @@ function MonitorTab() {
 
 function CreateModelsSection() {
   const installed = useCreate((s) => s.installed);
+  const customModels = useCreate((s) => s.customModels);
+  const discoveredModels = useCreate((s) => s.discoveredModels);
   const checkFiles = useCreate((s) => s.checkFiles);
   const img = useStore((s) => s.engines.image);
   const loaded = useCreate((s) => s.loadedModel);
   const setPage = useStore((s) => s.setPage);
   const de = useStore((s) => s.settings.lang === "de");
+  const models = useMemo(() => allCreateModels(customModels, discoveredModels), [customModels, discoveredModels]);
   useEffect(() => {
     checkFiles();
   }, []);
@@ -817,7 +859,7 @@ function CreateModelsSection() {
     <>
       <div className="section-title">{t("Image & video models")}</div>
       <div className="cards">
-        {CREATE_MODELS.map((m) => {
+        {models.map((m) => {
           const on = loaded === m.id && img?.status === "ready";
           return (
             <div key={m.id} className={`model-card panel ${on ? "active" : ""}`}>
@@ -825,13 +867,17 @@ function CreateModelsSection() {
                 <div className="mc-icon">{m.kind === "image" ? <ImageIcon size={18} /> : <Film size={18} />}</div>
                 <div className="mc-title">
                   <b className="ellipsis">{m.name}</b>
-                  <span className="muted small ellipsis">{m.kind === "image" ? t("Image") : t("Video")} · ~{m.sizeGB} GB</span>
+                  <span className="muted small ellipsis">
+                    {m.kind === "image" ? t("Image") : t("Video")}
+                    {m.sizeGB > 0 ? ` · ~${m.sizeGB} GB` : ""}
+                    {m.source === "custom" ? ` · ${t("Custom")}` : m.source === "discovered" ? ` · ${t("Local")}` : ""}
+                  </span>
                 </div>
               </div>
               <span className="muted small">{de ? m.descDe : m.desc}</span>
               <div className="mc-actions">
                 {installed[m.id] === false ? (
-                  <span className="tag warn-tag">{t("Downloading…")}</span>
+                  <span className="tag warn-tag">{t("Not installed")}</span>
                 ) : (
                   <button
                     className="btn"

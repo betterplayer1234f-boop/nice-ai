@@ -16,6 +16,7 @@ import { KnowledgePage } from "./pages/Knowledge";
 import { SettingsPage } from "./pages/Settings";
 import { stopGeneration } from "./lib/llm";
 import { stopSpeaking } from "./lib/voice";
+import { copyText } from "./lib/clipboard";
 
 export default function App() {
   const s = useStore((x) => x.settings);
@@ -50,8 +51,16 @@ export default function App() {
         stopSpeaking();
       }
     };
+    const onCopy = () => {
+      const sel = window.getSelection()?.toString();
+      if (sel) void copyText(sel);
+    };
     window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
+    window.addEventListener("copy", onCopy);
+    return () => {
+      window.removeEventListener("keydown", h);
+      window.removeEventListener("copy", onCopy);
+    };
   }, []);
 
   return (

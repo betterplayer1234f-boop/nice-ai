@@ -65,11 +65,21 @@ export interface StartOpts {
   cacheK?: string;
   cacheV?: string;
   threads?: number;
+  threadsBatch?: number;
+  cacheReuse?: number;
   parallel?: number;
   apiKey?: string;
   cpuOnly?: boolean;
+  cpuMoe?: boolean;
+  moeCacheMib?: number;
+  moeCacheCpuShare?: number;
+  backendSampling?: boolean;
+  pinPhysicalCores?: boolean;
   embedding?: boolean;
   spec?: string;
+  cacheKDraft?: string;
+  cacheVDraft?: string;
+  draftUbatch?: number;
   mtp?: string | null;
   alias?: string;
   fitMargin?: number;
@@ -89,14 +99,39 @@ export interface SdSaved {
   elapsed_ms: number | null;
 }
 
+export interface ScannedCreateModel {
+  id: string;
+  name: string;
+  kind: "image" | "video";
+  mode: "full" | "split";
+  modelPath: string;
+  highNoisePath?: string | null;
+  vaePath?: string | null;
+  audioVaePath?: string | null;
+  llmPath?: string | null;
+  llmVisionPath?: string | null;
+  t5xxlPath?: string | null;
+  clipLPath?: string | null;
+  clipGPath?: string | null;
+  clipVisionPath?: string | null;
+  motionModulePath?: string | null;
+  embeddingsConnectorsPath?: string | null;
+  sizeBytes: number;
+  audio: boolean;
+  dir: string;
+}
+
 export const api = {
   sdInfo: () => invoke<{ dir: string; installed: boolean }>("sd_info"),
   sdStart: (opts: { port: number; model: string; args: string[] }) => invoke<InstanceInfo>("sd_start", { opts }),
+  sdScanModels: (dirs: string[]) => invoke<ScannedCreateModel[]>("sd_scan_models", { dirs }),
   sdHttp: (port: number, method: "GET" | "POST", path: string, body?: unknown) =>
     invoke<{ status: number; body: string }>("sd_http", { port, method, path, body: body === undefined ? null : JSON.stringify(body) }),
   sdSave: (port: number, jobId: string, outDir: string, stem: string) => invoke<SdSaved>("sd_save", { port, jobId, outDir, stem }),
   fileDataUrl: (path: string) => invoke<string>("file_data_url", { path }),
   deleteOutput: (path: string, outDir: string) => invoke<void>("delete_output", { path, outDir }),
+  clipboardWrite: (text: string) => invoke<void>("clipboard_write", { text }),
+  clipboardRead: () => invoke<string>("clipboard_read"),
   engineInfo: () => invoke<{ dir: string; server: string; installed: boolean; data_dir: string }>("engine_info"),
   engineStart: (opts: StartOpts) => invoke<InstanceInfo>("engine_start", { opts }),
   engineStop: (role: string) => invoke<boolean>("engine_stop", { role }),

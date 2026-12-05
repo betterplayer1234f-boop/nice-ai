@@ -110,10 +110,47 @@ export function defaultCtxFor(meta: GgufMeta | null): number {
   return Math.min(8192, max);
 }
 
+export interface AutoTuneResult {
+  ctx: number;
+  draft: number;
+  fitsGpu: boolean;
+  kv: string;
+  kvK: string;
+  kvV: string;
+  threads: number;
+  threadsBatch: number;
+  loadMode: string;
+  cpuMoe: boolean;
+  moeCacheMib: number;
+  moeCacheCpuShare: number;
+  ubatch: number;
+  spec: string;
+}
+
+export interface AutoTuneOpts {
+  /** Live free VRAM in bytes (after unloading any previous chat model). 0 = estimate from vramTotal. */
+  vramFree?: number;
+  /** Explicit user-selected context length (0 = auto-pick optimal). */
+  targetCtx?: number;
+  /** User explicitly forced MTP speculative decoding. */
+  forceMtp?: boolean;
+  /** Vision projector is enabled and offloaded to GPU (needs ~0.9 GB VRAM). */
+  mmprojOnGpu?: boolean;
+  /** User-selected K/V cache precision (when not "auto"). */
+  kvK?: string;
+  kvV?: string;
+}
+
 /**
- * Measured on RTX 3060 12 GB (2026-11-08): a model that fits fully on the GPU is fastest with
- * 16k context + MTP 2 drafts (MTP needs the spare VRAM). A model that spills into RAM is
- * fastest with its normal context + MTP 1 draft.
+ * VRAM-aware auto-tuning for maximum context window (up to 512k) with minimal tok/s sacrifice:
+ * - For MoE models that spill VRAM (e.g. Qwen4-35B-A3B on 12 GB GPUs): keeps 100% of attention,
+ *   recurrent layers, shared experts, embeddings, and fused top-k on GPU (-ngl 99 -cmoe), keeps
+ *   cold experts in RAM, and turns all remaining VRAM into a dynamic GPU expert cache
+ *   (--moe-cache-mib). Disables built-in MTP by default so that ~1.5-2 GB goes directly into
+ *   the expert cache (benchmarked 2.8x-7x faster than static layer offload, up to 512k context).
+ * - For models that fit fully in VRAM: pairs Flash Attention with quantized KV cache inside
+ *   spare VRAM so no model layers get evicted to RAM.
+ * - Uses physical cores (-t) for MoE token generation and full logical threads (-tb) for prefill.
  */
 export function autoTune(
   meta: GgufMeta | null,
@@ -121,43 +158,140 @@ export function autoTune(
   vramTotal: number,
   reserveMiB = 1280,
   cpuThreads = 0,
-): { ctx: number; draft: number; fitsGpu: boolean; kv: string; threads: number; loadMode: string } {
-  const fitsGpu = vramTotal > 0 && size < vramTotal * 0.85;
-  // MTP needs ~1 GB extra VRAM. Only use it when the user chose "max speed" (little room left for other apps).
-  const maxSpeed = reserveMiB <= 900;
-  if (fitsGpu) {
-    // Max speed: 16k + q8 cache + MTP (uses nearly all VRAM). Normal: 32k with a compact q4 cache — same VRAM as 16k q8.
-    if (maxSpeed && meta?.nextn_layers) return { ctx: Math.min(16384, meta.context_length || 16384), draft: 2, fitsGpu, kv: "q8_0", threads: 0, loadMode: "" };
-    return { ctx: Math.min(32768, meta?.context_length || 32768), draft: 0, fitsGpu, kv: "q4_0", threads: 0, loadMode: "" };
-  }
-  // Spills into RAM. Measured (2026-11-08): a compact q4 cache keeps more weights on the GPU (+15%).
-  // MTP only pays off when much of the model sits in RAM (IQ4_XS 14.4 GB: +2-5%); for a 12 GB file it costs ~20%.
-  const heavySpill = vramTotal > 0 && size > vramTotal * 1.05;
-  // Measured 2026-12-04, Qwen4-35B-A3B (MoE) on RTX 3060 12 GB + dual-channel DDR4 (35 GB/s):
-  // - MTP 1 draft is best (2: about equal, 3-4: 20-30% slower, confidence cut-off --spec-draft-p-min: slower)
-  // - threads = physical cores: +3%
-  // - --load-mode none (lets llama.cpp repack the CPU-side weights): +3% writing and +25% prompt reading
-  //   when the part in RAM is ~1-1.6x VRAM (Q3_K_XL). With more in RAM (Q4_K_XL) writing got slower, and with
-  //   the model almost fully on the GPU (IQ2_XXS) it was 6-9% slower too.
-  const moe = !!meta?.expert_count;
-  const inRam = size - vramTotal;
-  // Context: as big as stays cheap. Hybrid-attention models like Qwen4 need only ~0.8 GB of cache at 128k (q4_0).
-  // Measured 2026-12-05 on Qwen4 Fast (idle PC): 128k ≈ 64k speed (−2% writing, −5% prompt reading);
-  // 256k ≈ −12% → 128k default. A smaller -ub to save VRAM cost a third of prompt speed, so it stays default.
+  opts?: AutoTuneOpts,
+): AutoTuneResult {
   const maxCtx = meta?.context_length || 32768;
-  const ctx =
-    maxCtx >= 131072 && kvBytes(meta, 131072, "q4_0", "q4_0", size) < 1.0e9
-      ? 131072
-      : maxCtx >= 65536 && kvBytes(meta, 65536, "q4_0", "q4_0", size) < 0.6e9
-        ? 65536
-        : Math.min(32768, maxCtx);
+  const fitsGpu = vramTotal > 0 && size < vramTotal * 0.85;
+  const maxSpeed = reserveMiB <= 900;
+  const reserveBytes = reserveMiB * 1024 * 1024;
+  const moeCount = meta?.expert_count ?? 0;
+
+  if (fitsGpu) {
+    const tiers = [524288, 262144, 131072, 98304, 65536, 49152, 32768, 16384].filter((c) => c <= maxCtx);
+    if (!tiers.length) tiers.push(Math.min(16384, maxCtx));
+    const pickCtx = (budget: number, k: string, v: string) =>
+      tiers.find((c) => kvBytes(meta, c, k, v, size) <= budget) ?? tiers[tiers.length - 1];
+
+    const spare = Math.max(0, vramTotal - reserveBytes - size - 0.65e9 - (opts?.mmprojOnGpu ? 0.9e9 : 0));
+    const useMtp = (opts?.forceMtp || (maxSpeed && spare > 1.45e9)) && !!meta?.nextn_layers;
+    const kvBudget = Math.max(0.45e9, (spare - (useMtp ? 1.0e9 : 0)) * 0.85);
+    const ctxAsym = opts?.targetCtx || pickCtx(kvBudget, "q8_0", "q4_0");
+    if (!opts?.targetCtx && ctxAsym >= 65536 && kvBytes(meta, ctxAsym, "q8_0", "q4_0", size) <= kvBudget) {
+      return { ctx: ctxAsym, draft: useMtp ? 2 : 0, fitsGpu, kv: "q4_0", kvK: "q8_0", kvV: "q4_0", threads: 0, threadsBatch: 0, loadMode: "", cpuMoe: false, moeCacheMib: 0, moeCacheCpuShare: 0, ubatch: 0, spec: useMtp ? "draft-mtp" : "none" };
+    }
+    const ctxQ4 = opts?.targetCtx || pickCtx(kvBudget, "q4_0", "q4_0");
+    return { ctx: ctxQ4, draft: useMtp ? 2 : 0, fitsGpu, kv: "q4_0", kvK: "q4_0", kvV: "q4_0", threads: 0, threadsBatch: 0, loadMode: "", cpuMoe: false, moeCacheMib: 0, moeCacheCpuShare: 0, ubatch: 0, spec: useMtp ? "draft-mtp" : "none" };
+  }
+
+  // MoE model that spills VRAM on a >= 6 GB GPU:
+  // Dynamic GPU expert cache (-ngl 99 -cmoe --moe-cache-mib) + hybrid CPU miss compute (--moe-cache-cpu-share 0.92)
+  // + tight -ub at 524k (frees ~800 MiB for the GPU expert cache) + zero-VRAM ngram-mod speculative decoding.
+  if (moeCount >= 16 && vramTotal >= 6e9) {
+    const kvK = opts?.kvK && opts.kvK !== "auto" ? opts.kvK : "q4_0";
+    const kvV = opts?.kvV && opts.kvV !== "auto" ? opts.kvV : "q4_0";
+    // Keep safe live VRAM headroom for desktop/browser without double-subtracting desktop VRAM
+    const headroomMiB = reserveMiB <= 800 ? 448 : Math.min(reserveMiB, 896);
+    const rawUsableMiB =
+      opts?.vramFree && opts.vramFree > 0
+        ? opts.vramFree / 1048576 - headroomMiB
+        : vramTotal / 1048576 - 850 - headroomMiB;
+    const usableMiB = Math.max(
+      0,
+      rawUsableMiB - (opts?.forceMtp ? 1500 : 0) - (opts?.mmprojOnGpu ? 900 : 0),
+    );
+
+    const layers = meta?.block_count || 40;
+    const sizeScale = Math.max(0.92, Math.min(1.12, size / 30e9));
+    // Non-MoE GPU weights: embeddings + output + attention + recurrent + shared experts (~2.32 GB on Qwen4 Q4_K_XL)
+    const nonMoeMiB = Math.round(Math.min((size / 1048576) * 0.32, Math.max(1150, layers * 52 * sizeScale)));
+    const indexerFactor = (meta?.full_attention_interval ?? 0) >= 4 ? 1.137 : 1.0;
+    const maxUsefulCacheMiB = Math.floor(((size / 1048576) * 0.85) / 256) * 256;
+
+    const fixedMiB = (ctx: number, ub: number) => {
+      const kvMiB = Math.ceil((kvBytes(meta, ctx, kvK, kvV, size) * indexerFactor) / 1048576);
+      const ubSlope = ub <= 64 ? 195 : ub <= 128 ? 265 : ub <= 256 ? 358 : 476;
+      const computeMiB = Math.ceil(220 + (ctx / 131072) * ubSlope);
+      return nonMoeMiB + kvMiB + computeMiB + 180;
+    };
+
+    const planFor = (ctx: number) => {
+      const cacheFor = (ub: number) => Math.min(maxUsefulCacheMiB, Math.floor((usableMiB - fixedMiB(ctx, ub)) / 256) * 256);
+      const c512 = cacheFor(512);
+      const c256 = cacheFor(256);
+      const c128 = cacheFor(128);
+      const c64 = cacheFor(64);
+      if (ctx >= 393216) {
+        // At 384k-512k on 12 GB GPUs, -ub 64 frees ~650-1100 MiB of compute buffer directly into --moe-cache-mib
+        // (raising GPU expert hit rate to ~76% and pushing Q4_K_XL to 42-44+ tok/s).
+        // On 16-24 GB GPUs where larger ubatch still leaves >= 3.5-4 GB expert cache, prefer faster prefill.
+        if (c512 >= 4096) return { ubatch: 512, moeCacheMib: c512 };
+        if (c256 >= 3584) return { ubatch: 256, moeCacheMib: c256 };
+        if (c128 >= 3584) return { ubatch: 128, moeCacheMib: c128 };
+        return { ubatch: 64, moeCacheMib: Math.max(0, c64) };
+      }
+      if (c512 >= 3584 || c512 >= c256) return { ubatch: 512, moeCacheMib: Math.max(0, c512) };
+      if (c256 >= 2560) return { ubatch: 256, moeCacheMib: Math.max(0, c256) };
+      return { ubatch: 128, moeCacheMib: Math.max(0, c128) };
+    };
+
+    const tiers = [524288, 262144, 131072, 98304, 65536, 32768, 16384].filter((c) => c <= maxCtx);
+    if (!tiers.length) tiers.push(Math.min(16384, maxCtx));
+
+    let ctx = opts?.targetCtx || 0;
+    if (!ctx) {
+      ctx =
+        tiers.find((c) => {
+          const p = planFor(c);
+          const minCache = c >= 524288 ? 2048 : c >= 262144 ? 2048 : 1024;
+          return p.moeCacheMib >= minCache;
+        }) ?? tiers[tiers.length - 1];
+    }
+    const plan = planFor(ctx);
+    const genThreads = cpuThreads > 0 ? Math.max(2, Math.floor(cpuThreads / 2)) : 0;
+    return {
+      ctx,
+      draft: opts?.forceMtp && meta?.nextn_layers ? 1 : 0,
+      fitsGpu,
+      kv: "q4_0",
+      kvK,
+      kvV,
+      threads: genThreads,
+      threadsBatch: genThreads > 0 && cpuThreads > genThreads ? cpuThreads : 0,
+      loadMode: "",
+      cpuMoe: true,
+      moeCacheMib: plan.moeCacheMib,
+      // Run 92% of cold misses on CPU (DDR4/DDR5 is 3x faster than PCIe Gen3) while streaming 8% to keep the GPU cache warm
+      moeCacheCpuShare: plan.moeCacheMib > 0 ? 0.92 : 0,
+      ubatch: plan.ubatch,
+      spec: opts?.forceMtp && meta?.nextn_layers ? "draft-mtp" : "ngram-mod",
+    };
+  }
+
+  // Dense or low-VRAM spill into RAM: keep KV cache compact (q4_0) and capped to a small slice of VRAM
+  const tiers = [131072, 98304, 65536, 49152, 32768, 16384].filter((c) => c <= maxCtx);
+  if (!tiers.length) tiers.push(Math.min(16384, maxCtx));
+  const pickCtx = (budget: number, k: string, v: string) =>
+    tiers.find((c) => kvBytes(meta, c, k, v, size) <= budget) ?? tiers[tiers.length - 1];
+
+  const heavySpill = vramTotal > 0 && size > vramTotal * 1.05;
+  const kvBudget = vramTotal > 0 ? Math.min(1.15e9, Math.max(0.55e9, vramTotal * 0.12)) : 1.0e9;
+  const ctx = opts?.targetCtx || pickCtx(kvBudget, "q4_0", "q4_0");
+  const genThreads = moeCount > 0 && cpuThreads > 0 ? Math.max(2, Math.floor(cpuThreads / 2)) : 0;
   return {
     ctx,
     draft: heavySpill && meta?.nextn_layers ? 1 : 0,
     fitsGpu,
     kv: "q4_0",
-    threads: moe && cpuThreads > 0 ? Math.max(2, Math.floor(cpuThreads / 2)) : 0,
-    loadMode: moe && inRam > vramTotal && inRam <= vramTotal * 1.6 ? "none" : "",
+    kvK: "q4_0",
+    kvV: "q4_0",
+    threads: genThreads,
+    threadsBatch: genThreads > 0 && cpuThreads > genThreads ? cpuThreads : 0,
+    loadMode: "",
+    cpuMoe: false,
+    moeCacheMib: 0,
+    moeCacheCpuShare: 0,
+    ubatch: 0,
+    spec: heavySpill && meta?.nextn_layers ? "draft-mtp" : "none",
   };
 }
 

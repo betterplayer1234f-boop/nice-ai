@@ -44,11 +44,25 @@ pub struct StartOpts {
     pub cache_k: Option<String>,
     pub cache_v: Option<String>,
     pub threads: Option<i32>,
+    pub threads_batch: Option<i32>,
+    pub cache_reuse: Option<u32>,
     pub parallel: Option<i32>,
     pub api_key: Option<String>,
     pub cpu_only: Option<bool>,
+    /// Keep all attention/shared layers on GPU (-ngl 99 -cmoe) and cache hot MoE experts in VRAM
+    pub cpu_moe: Option<bool>,
+    pub moe_cache_mib: Option<u32>,
+    /// Share of MoE cache misses computed directly on CPU (DDR4/DDR5) instead of stalling PCIe (0..1)
+    pub moe_cache_cpu_share: Option<f32>,
+    /// Keep vocabulary sampling on GPU (-bs) to avoid copying logits over PCIe every token
+    pub backend_sampling: Option<bool>,
+    /// Pin generation threads strictly to distinct physical cores with spin-polling, keeping batch threads unpinned
+    pub pin_physical_cores: Option<bool>,
     pub embedding: Option<bool>,
     pub spec: Option<String>,
+    pub cache_k_draft: Option<String>,
+    pub cache_v_draft: Option<String>,
+    pub draft_ubatch: Option<u32>,
     pub alias: Option<String>,
     pub fit_margin: Option<u32>,
     pub mlock: Option<bool>,
@@ -116,6 +130,61 @@ fn kill_instance(inst: &mut Instance) {
     let _ = inst.child.wait();
 }
 
+/// Reads Linux sysfs CPU topology to build a hex affinity mask with one logical CPU per distinct
+/// physical core (e.g. `0x00ff` on an 8c/16t Intel CPU) plus a mask covering all online CPUs.
+fn cpu_affinity_masks() -> Option<(String, String)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut phys_cpus: Vec<u32> = Vec::new();
+    let mut all_cpus: Vec<u32> = Vec::new();
+    let rd = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut ids: Vec<u32> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.strip_prefix("cpu")?.parse::<u32>().ok()
+        })
+        .collect();
+    ids.sort_unstable();
+    for cpu in ids {
+        let online = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/online"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(true);
+        if !online {
+            continue;
+        }
+        all_cpus.push(cpu);
+        let pkg = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let core = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/core_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(cpu);
+        if seen.insert((pkg, core)) {
+            phys_cpus.push(cpu);
+        }
+    }
+    if phys_cpus.is_empty() || all_cpus.len() <= phys_cpus.len() {
+        return None;
+    }
+    let to_hex = |cpus: &[u32]| -> String {
+        let max_cpu = *cpus.iter().max().unwrap_or(&0) as usize;
+        let nbytes = (max_cpu / 8) + 1;
+        let mut bytes = vec![0u8; nbytes];
+        for &c in cpus {
+            bytes[(c as usize) / 8] |= 1u8 << ((c as usize) % 8);
+        }
+        let mut hex = String::from("0x");
+        for b in bytes.iter().rev() {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        hex
+    };
+    Some((to_hex(&phys_cpus), to_hex(&all_cpus)))
+}
+
 #[tauri::command]
 pub fn engine_start(app: AppHandle, engines: State<Engines>, opts: StartOpts) -> Result<InstanceInfo, String> {
     let dir = engine_dir();
@@ -154,13 +223,28 @@ pub fn engine_start(app: AppHandle, engines: State<Engines>, opts: StartOpts) ->
     }
     if opts.cpu_only.unwrap_or(false) {
         args.extend(["-ngl".into(), "0".into(), "--no-mmproj-offload".into(), "-fit".into(), "off".into()]);
+    } else if opts.cpu_moe.unwrap_or(false) {
+        let ngl = opts.gpu_layers.as_deref().filter(|g| !g.is_empty() && *g != "auto").unwrap_or("99");
+        args.extend(["-ngl".into(), ngl.into(), "-cmoe".into(), "-fit".into(), "off".into()]);
+        if let Some(mib) = opts.moe_cache_mib {
+            if mib > 0 {
+                args.extend(["--moe-cache-mib".into(), mib.to_string()]);
+            }
+        }
+        if let Some(share) = opts.moe_cache_cpu_share {
+            if share > 0.0 && share <= 1.0 {
+                args.extend(["--moe-cache-cpu-share".into(), format!("{share:.2}")]);
+            }
+        }
     } else if let Some(g) = &opts.gpu_layers {
         if !g.is_empty() && g != "auto" {
             args.extend(["-ngl".into(), g.clone()]);
         }
     }
-    if let Some(m) = opts.fit_margin {
-        args.extend(["-fitt".into(), m.to_string()]);
+    if !opts.cpu_only.unwrap_or(false) && !opts.cpu_moe.unwrap_or(false) {
+        if let Some(m) = opts.fit_margin {
+            args.extend(["-fitt".into(), m.to_string()]);
+        }
     }
     if let Some(f) = &opts.flash_attn {
         args.extend(["-fa".into(), f.clone()]);
@@ -174,6 +258,39 @@ pub fn engine_start(app: AppHandle, engines: State<Engines>, opts: StartOpts) ->
     if let Some(t) = opts.threads {
         if t > 0 {
             args.extend(["-t".into(), t.to_string()]);
+        }
+    }
+    if let Some(tb) = opts.threads_batch {
+        if tb > 0 {
+            args.extend(["-tb".into(), tb.to_string()]);
+        }
+    }
+    if opts.pin_physical_cores.unwrap_or(false) {
+        if let Some((phys_mask, all_mask)) = cpu_affinity_masks() {
+            args.extend([
+                "-C".into(),
+                phys_mask,
+                "--cpu-strict".into(),
+                "1".into(),
+                "--poll".into(),
+                "100".into(),
+                "-Cb".into(),
+                all_mask,
+                "--cpu-strict-batch".into(),
+                "0".into(),
+                "--poll-batch".into(),
+                "0".into(),
+            ]);
+        } else {
+            args.extend(["--poll".into(), "100".into(), "--poll-batch".into(), "0".into()]);
+        }
+    }
+    if opts.backend_sampling.unwrap_or(false) {
+        args.push("-bs".into());
+    }
+    if let Some(cr) = opts.cache_reuse {
+        if cr > 0 {
+            args.extend(["--cache-reuse".into(), cr.to_string()]);
         }
     }
     if let Some(p) = opts.parallel {
@@ -190,12 +307,28 @@ pub fn engine_start(app: AppHandle, engines: State<Engines>, opts: StartOpts) ->
         args.push("--embedding".into());
     }
     if let Some(s) = &opts.spec {
-        if !s.is_empty() && s != "none" {
+        if !s.is_empty() {
+            // Explicitly pass --spec-type none too: models with built-in MTP (e.g. Qwen4) auto-enable MTP otherwise.
             args.extend(["--spec-type".into(), s.clone()]);
             if s == "draft-mtp" {
                 if let Some(m) = &opts.mtp {
                     if !m.is_empty() {
                         args.extend(["-md".into(), m.clone()]);
+                    }
+                }
+                if let Some(kd) = &opts.cache_k_draft {
+                    if !kd.is_empty() && kd != "auto" {
+                        args.extend(["-ctkd".into(), kd.clone()]);
+                    }
+                }
+                if let Some(vd) = &opts.cache_v_draft {
+                    if !vd.is_empty() && vd != "auto" {
+                        args.extend(["-ctvd".into(), vd.clone()]);
+                    }
+                }
+                if let Some(du) = opts.draft_ubatch {
+                    if du > 0 {
+                        args.extend(["--spec-draft-n-ubatch".into(), du.to_string()]);
                     }
                 }
             }
@@ -264,6 +397,10 @@ pub fn spawn_server(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if label == "llama-server" {
+        cmd.env("GGML_CUDA_REGISTER_HOST", "1")
+            .env("GGML_CUDA_GRAPH_OPT", "1");
+    }
     // Make sure the server dies with the app (never leave VRAM occupied).
     unsafe {
         cmd.pre_exec(|| {

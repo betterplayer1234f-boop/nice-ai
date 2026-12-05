@@ -42,6 +42,7 @@ const mathInline: TokenizerAndRendererExtension = {
 };
 
 const PREVIEWABLE = new Set(["html", "svg", "xml-svg"]);
+const RUNNABLE = new Set(["bash", "sh", "shell", "zsh", "fish", "console", "terminal", "shellsession"]);
 
 const md = new Marked({ gfm: true, breaks: false });
 md.use({
@@ -57,7 +58,8 @@ md.use({
       }
       const lines = text.split("\n").length;
       const preview = PREVIEWABLE.has(language) || (language === "" && /^\s*<(!doctype|html|svg)/i.test(text));
-      return `<div class="codeblock" data-lang="${esc(language)}"><div class="code-head"><span class="code-lang">${esc(language || "text")}</span><span class="code-lines">${lines} lines</span><span class="grow"></span>${preview ? `<button class="code-btn" data-act="preview">▶ Preview</button>` : ""}<button class="code-btn" data-act="save">Save</button><button class="code-btn" data-act="copy">Copy</button></div><pre><code class="hljs">${html}</code></pre><textarea class="code-raw" hidden>${esc(text)}</textarea></div>`;
+      const runnable = RUNNABLE.has(language);
+      return `<div class="codeblock" data-lang="${esc(language)}"><div class="code-head"><span class="code-lang">${esc(language || "text")}</span><span class="code-lines">${lines} lines</span><span class="grow"></span>${runnable ? `<button class="code-btn" data-act="run">▶ Run</button>` : ""}${preview ? `<button class="code-btn" data-act="preview">▶ Preview</button>` : ""}<button class="code-btn" data-act="save">Save</button><button class="code-btn" data-act="copy">Copy</button></div><pre><code class="hljs">${html}</code></pre><textarea class="code-raw" hidden>${esc(text)}</textarea></div>`;
     },
     link({ href, title, tokens }) {
       const text = this.parser.parseInline(tokens);

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   ArrowUp, Square, Paperclip, Mic, MicOff, Globe, Brain, BookOpen, Copy, RefreshCw, Pencil, Trash2, Volume2, ChevronLeft,
@@ -9,11 +9,11 @@ import { db, deepestLeaf, pathFrom, uid, type Attachment, type Chat, type Messag
 import { useStore } from "../lib/store";
 import { t } from "../lib/i18n";
 import { generate, sendMessage, stopGeneration } from "../lib/llm";
-import { renderMarkdown, langExt } from "../lib/markdown";
+import { copyText } from "../lib/clipboard";
 import { fileToText, imageToDataUrl, isImage } from "../lib/files";
 import { cancelRecording, speak, startRecording, stopAndTranscribe, stopSpeaking } from "../lib/voice";
-import { saveCode } from "./exporters";
-import { Chaser, Modal, SegBox, Slider, Toggle, motionOn, useClickOutside } from "./ui";
+import { ActivityStatus, Chaser, Modal, SegBox, Select, Slider, Toggle, motionOn, useClickOutside } from "./ui";
+import { Markdown } from "./Markdown";
 import { askConfirm } from "./dialogs";
 import { ThinkBox } from "./ThinkBox";
 import { PcApproval } from "./PcApproval";
@@ -122,13 +122,12 @@ function ChatHeader({ chat }: { chat: Chat | null }) {
         </button>
       )}
       <div className="persona-pick">
-        <select className="select" value={personaId} onChange={(e) => setPersona(e.target.value)}>
-          {personas.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
+        <Select
+          className="persona-select"
+          value={personaId}
+          options={personas.map((p) => ({ value: p.id, label: p.name }))}
+          onChange={(v) => setPersona(v)}
+        />
       </div>
       <div className="chat-title ellipsis">{chat?.title ?? ""}</div>
       <div className="grow" />
@@ -511,29 +510,6 @@ function openCreate(id: CreateModelId) {
 
 /* ---------------- Message ---------------- */
 
-const Markdown = memo(function Markdown({ text, streaming }: { text: string; streaming?: boolean }) {
-  const html = useMemo(() => renderMarkdown(text, streaming), [text, streaming]);
-  const setArtifact = useStore((s) => s.setArtifact);
-  const onClick = useCallback(
-    (e: React.MouseEvent) => {
-      const btn = (e.target as HTMLElement).closest<HTMLElement>(".code-btn");
-      if (!btn) return;
-      const block = btn.closest(".codeblock")!;
-      const code = (block.querySelector("textarea.code-raw") as HTMLTextAreaElement).value;
-      const lang = block.getAttribute("data-lang") || "";
-      const act = btn.dataset.act;
-      if (act === "copy") {
-        navigator.clipboard.writeText(code);
-        btn.textContent = "✓";
-        setTimeout(() => (btn.textContent = "Copy"), 1200);
-      } else if (act === "preview") setArtifact({ code, lang: lang || "html" });
-      else if (act === "save") saveCode(code, langExt(lang));
-    },
-    [setArtifact],
-  );
-  return <div className={`md ${streaming ? "streaming" : ""}`} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
-});
-
 function ToolSteps({ steps }: { steps: NonNullable<Message["steps"]> }) {
   const [open, setOpen] = useState<string | null>(null);
   return (
@@ -593,7 +569,7 @@ function MessageItem({ msg, all, chat, streaming }: { msg: Message; all: Message
   const [viewImg, setViewImg] = useState<string | null>(null);
 
   const copy = () => {
-    navigator.clipboard.writeText(msg.content);
+    void copyText(msg.content);
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };
@@ -704,11 +680,7 @@ function MessageItem({ msg, all, chat, streaming }: { msg: Message; all: Message
       <div className="msg-body">
         {msg.reasoning && <ThinkBox text={msg.reasoning} live={streaming && !msg.content} ms={msg.stats?.thinkMs} />}
         {msg.steps && msg.steps.length > 0 && <ToolSteps steps={msg.steps} />}
-        {waiting && (
-          <div className="generating">
-            <Chaser /> {t("Generating…")}
-          </div>
-        )}
+        {waiting && <ActivityStatus kind="loading" started={msg.createdAt} />}
         {editing ? (
           <div className="edit-box">
             <textarea className="input mono" value={draft} rows={Math.min(20, draft.split("\n").length + 1)} onChange={(e) => setDraft(e.target.value)} autoFocus />
@@ -722,7 +694,12 @@ function MessageItem({ msg, all, chat, streaming }: { msg: Message; all: Message
             </div>
           </div>
         ) : (
-          msg.content && <Markdown text={msg.content} streaming={streaming} />
+          <>
+            {msg.content && <Markdown text={msg.content} streaming={streaming} />}
+            {streaming && msg.content && (
+              <ActivityStatus kind={(msg.content.match(/^```/gm)?.length ?? 0) % 2 === 1 ? "cooking" : "writing"} className="compact" />
+            )}
+          </>
         )}
         {msg.error && (
           <div className="msg-error">
@@ -955,7 +932,7 @@ function Composer({ chat, generating, home }: { chat: Chat | null; generating: b
       }}
     >
       <PcApproval />
-      <div className="composer panel vt-composer">
+      <div className="composer panel">
         {slashList.length > 0 && (
           <div className="slash-menu panel">
             {slashList.map((p, i) => (

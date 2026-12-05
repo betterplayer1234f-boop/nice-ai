@@ -11,7 +11,7 @@ import { db, uid, type Persona, type PromptTpl } from "../lib/db";
 import { defaultSettings, useStore } from "../lib/store";
 import { t } from "../lib/i18n";
 import { api } from "../lib/api";
-import { Glide, Modal, Seg, Slider, Toggle } from "../components/ui";
+import { Glide, Modal, Seg, Select, Slider, Toggle } from "../components/ui";
 import { askConfirm } from "../components/dialogs";
 import { checkForUpdate, installUpdate, restartApp, useUpdate } from "../lib/update";
 import { exportAll, importAll } from "../components/exporters";
@@ -155,13 +155,7 @@ function ChatSettings() {
   return (
     <div className="panel set-card">
       <Row label={t("Default persona")}>
-        <select className="select" value={s.defaultPersona} onChange={(e) => set({ defaultPersona: e.target.value })}>
-          {personas.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
+        <Select value={s.defaultPersona} options={personas.map((p) => ({ value: p.id, label: p.name }))} onChange={(v) => set({ defaultPersona: v })} />
       </Row>
       <Row label={t("Thinking on by default")} hint={t("The model reasons first. Smarter answers, but slower.")}>
         <Toggle value={s.thinking} onChange={(thinking) => set({ thinking })} />
@@ -416,16 +410,11 @@ function VoiceSettings() {
   return (
     <div className="panel set-card">
       <Row label={t("Speech recognition model")} hint={t("Install it in Models → Add-ons.")}>
-        <select className="select" value={s.asrModel ?? ""} onChange={(e) => set({ asrModel: e.target.value || null })}>
-          <option value="">{t("Off")}</option>
-          {models
-            .filter((m) => m.kind === "asr")
-            .map((m) => (
-              <option key={m.path} value={m.path}>
-                {m.file}
-              </option>
-            ))}
-        </select>
+        <Select
+          value={s.asrModel ?? ""}
+          options={[{ value: "", label: t("Off") }, ...models.filter((m) => m.kind === "asr").map((m) => ({ value: m.path, label: m.file }))]}
+          onChange={(v) => set({ asrModel: v || null })}
+        />
       </Row>
       <Row label={t("Voice for reading aloud")}>
         <Seg
@@ -440,16 +429,11 @@ function VoiceSettings() {
       {s.ttsEngine === "neural" && (
         <>
           <Row label={t("Voice model")}>
-            <select className="select" value={s.ttsModel ?? ""} onChange={(e) => set({ ttsModel: e.target.value || null })}>
-              <option value="">{t("none – install in Add-ons")}</option>
-              {models
-                .filter((m) => m.kind === "tts")
-                .map((m) => (
-                  <option key={m.path} value={m.path}>
-                    {m.file}
-                  </option>
-                ))}
-            </select>
+            <Select
+              value={s.ttsModel ?? ""}
+              options={[{ value: "", label: t("none – install in Add-ons") }, ...models.filter((m) => m.kind === "tts").map((m) => ({ value: m.path, label: m.file }))]}
+              onChange={(v) => set({ ttsModel: v || null })}
+            />
           </Row>
           <Row label={t("Voice to copy")} hint={t("A 5–15 second clip of a voice. The AI speaks like it.")}>
             <div className="row gap wrap">

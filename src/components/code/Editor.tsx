@@ -9,6 +9,7 @@ import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { autocompletion, completionKeymap, closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { bracketMatching, foldGutter, foldKeymap, indentOnInput, syntaxHighlighting, HighlightStyle, StreamLanguage, indentUnit } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
+import { copyText, pasteText } from "../../lib/clipboard";
 import { useCode, takeJump, type Tab } from "../../lib/code";
 
 const hl = HighlightStyle.define([
@@ -120,6 +121,35 @@ export function CodeEditor({ tab, onSave }: { tab: Tab; onSave: (path: string, t
         highlightSelectionMatches(),
         keymap.of([
           { key: "Mod-s", preventDefault: true, run: (v) => (saveRef.current(path, v.state.doc.toString()), true) },
+          {
+            key: "Mod-c",
+            run: (v) => {
+              const sel = v.state.selection.ranges.map((r) => v.state.sliceDoc(r.from, r.to)).join("\n");
+              if (!sel) return false;
+              void copyText(sel);
+              return true;
+            },
+          },
+          {
+            key: "Mod-x",
+            run: (v) => {
+              const sel = v.state.selection.ranges.map((r) => v.state.sliceDoc(r.from, r.to)).join("\n");
+              if (!sel) return false;
+              void copyText(sel);
+              v.dispatch(v.state.replaceSelection(""));
+              return true;
+            },
+          },
+          {
+            key: "Mod-v",
+            preventDefault: true,
+            run: (v) => {
+              void pasteText().then((txt) => {
+                if (txt) v.dispatch(v.state.replaceSelection(txt));
+              });
+              return true;
+            },
+          },
           indentWithTab,
           ...closeBracketsKeymap,
           ...defaultKeymap,

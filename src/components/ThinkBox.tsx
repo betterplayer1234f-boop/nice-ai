@@ -51,7 +51,7 @@ export function ThinkBox({ text, live, ms }: { text: string; live: boolean; ms?:
         }}
       >
         {live ? <Chaser /> : <ChevronRight size={13} className={`chev ${open ? "open" : ""}`} />}
-        <span>{live ? t("Thinking…") : `${t("Thought for")} ${secs}s`}</span>
+        <span className={live ? "act-label" : ""}>{live ? t("Thinking…") : `${t("Thought for")} ${secs}s`}</span>
         <span className="tb-count">
           {live ? `${elapsed}s · ` : ""}
           {words} {t("words")}

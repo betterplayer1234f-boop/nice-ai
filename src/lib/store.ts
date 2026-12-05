@@ -1,4 +1,3 @@
-import { flushSync } from "react-dom";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { api, onEvent, type InstanceInfo, type LocalModel, type SysStats } from "./api";
@@ -226,29 +225,6 @@ async function waitHealthy(port: number, isAlive: () => boolean, timeoutMs = 600
   throw new Error("timeout waiting for engine");
 }
 
-/**
- * Chat ↔ Code: animated with a View Transition. The message box is a shared element (CSS
- * view-transition-name "composer"), so it morphs between the two pages while they slide.
- * Other page switches keep the normal fade.
- */
-function switchPage(from: Page, to: Page, apply: () => void) {
-  const doc = document as Document & { startViewTransition?: (cb: () => void) => { finished: Promise<void> } };
-  const motion = document.querySelector(".app")?.getAttribute("data-motion") !== "off" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const pair = (from === "chat" && to === "code") || (from === "code" && to === "chat");
-  if (!pair || !motion || !doc.startViewTransition || document.documentElement.dataset.vt) {
-    apply();
-    return;
-  }
-  document.documentElement.dataset.vt = to === "code" ? "to-code" : "to-chat";
-  try {
-    const vt = doc.startViewTransition(() => flushSync(apply));
-    vt.finished.finally(() => delete document.documentElement.dataset.vt);
-  } catch {
-    delete document.documentElement.dataset.vt;
-    apply();
-  }
-}
-
 export const useStore = create<State>()(
   persist(
     (set, get) => ({
@@ -266,9 +242,9 @@ export const useStore = create<State>()(
         })),
 
       page: "chat",
-      setPage: (page) => switchPage(get().page, page, () => set({ page })),
+      setPage: (page) => set({ page }),
       chatId: null,
-      setChatId: (chatId) => switchPage(get().page, "chat", () => set({ chatId, page: "chat" })),
+      setChatId: (chatId) => set({ chatId, page: "chat" }),
       sidebar: true,
       toggleSidebar: () => set((s) => ({ sidebar: !s.sidebar })),
       palette: false,
@@ -332,19 +308,50 @@ export const useStore = create<State>()(
         const s = get().settings;
         const lm = get().localModels.find((m) => m.path === path);
         const saved = { ...defaultModelConfig(), ...s.modelConfigs[path] };
-        const vramTotal = get().stats?.gpu?.mem_total ?? (await api.sysStats().catch(() => null))?.gpu?.mem_total ?? 0;
-        const tune = autoTune(lm?.meta ?? null, lm?.size ?? 0, vramTotal, s.vramReserve, get().stats?.cpu_threads ?? 0);
-        const cfg = {
-          ...saved,
-          ctx: saved.ctx || tune.ctx,
-          draftMax: saved.draftMax || tune.draft,
-          cacheK: saved.cacheK === "auto" ? tune.kv : saved.cacheK,
-          cacheV: saved.cacheV === "auto" ? tune.kv : saved.cacheV,
-        };
-        const mmproj = cfg.mmproj === null ? lm?.mmproj ?? null : cfg.mmproj || null;
+        const mmproj = saved.mmproj === null ? lm?.mmproj ?? null : saved.mmproj || null;
         const port = s.apiPort;
+        const prevStatus = get().engines.chat?.status;
         set((st) => ({ engines: { ...st.engines, chat: { status: "loading", model: path, port, loadStarted: Date.now() } } }));
         try {
+          // Stop any running chat model first so live free VRAM reflects the real budget for the MoE GPU cache.
+          if (prevStatus === "ready" || prevStatus === "loading") {
+            await api.engineStop("chat").catch(() => {});
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          const freshStats = await api.sysStats().catch(() => get().stats);
+          const vramTotal = freshStats?.gpu?.mem_total ?? 0;
+          const vramFree = freshStats?.gpu ? Math.max(0, freshStats.gpu.mem_total - freshStats.gpu.mem_used) : 0;
+          const cpuThreads = freshStats?.cpu_threads ?? get().stats?.cpu_threads ?? 0;
+          const reserve = saved.fitMargin || s.vramReserve || 1280;
+          const forceMtp = saved.spec === "draft-mtp";
+          const tune = autoTune(lm?.meta ?? null, lm?.size ?? 0, vramTotal, reserve, cpuThreads, {
+            vramFree,
+            targetCtx: saved.ctx || 0,
+            forceMtp,
+            mmprojOnGpu: !!mmproj && !saved.mmprojCpu,
+            kvK: saved.cacheK,
+            kvV: saved.cacheV,
+          });
+          const hasManualMoe = /(^|\s)(-cmoe|--cpu-moe|--moe-cache-mib)\b/.test(saved.extra);
+          const useCpuMoe = tune.cpuMoe && saved.gpuLayers === "auto" && !hasManualMoe;
+          const cfg = {
+            ...saved,
+            ctx: saved.ctx || tune.ctx,
+            draftMax: saved.draftMax || tune.draft,
+            cacheK: saved.cacheK === "auto" ? tune.kvK : saved.cacheK,
+            cacheV: saved.cacheV === "auto" ? tune.kvV : saved.cacheV,
+          };
+          const spec =
+            cfg.spec === "auto"
+              ? useCpuMoe
+                ? tune.spec
+                : (lm?.meta?.nextn_layers || lm?.mtp) && cfg.draftMax > 0
+                  ? "draft-mtp"
+                  : "none"
+              : cfg.spec;
+          const isMtp = spec === "draft-mtp";
+          const hasManualAff = /(^|\s)(-C|--cpu-mask|-Cr|--cpu-range|--poll)\b/.test(saved.extra);
+          const hasManualBs = /(^|\s)(-bs|--backend-sampling)\b/.test(saved.extra);
           await api.engineStart({
             role: "chat",
             model: path,
@@ -353,28 +360,38 @@ export const useStore = create<State>()(
             host: s.apiHost,
             ctx: cfg.ctx,
             gpuLayers: cfg.gpuLayers,
+            cpuMoe: useCpuMoe,
+            moeCacheMib: useCpuMoe && tune.moeCacheMib > 0 ? tune.moeCacheMib : undefined,
+            moeCacheCpuShare: useCpuMoe && tune.moeCacheCpuShare > 0 ? tune.moeCacheCpuShare : undefined,
+            backendSampling: useCpuMoe && !isMtp && !hasManualBs,
+            pinPhysicalCores: useCpuMoe && !cfg.threads && !hasManualAff,
             flashAttn: cfg.flashAttn,
             cacheK: cfg.cacheK,
             cacheV: cfg.cacheV,
             threads: cfg.threads || tune.threads,
+            threadsBatch: cfg.threads ? 0 : tune.threadsBatch,
+            cacheReuse: 256,
             parallel: 1,
             apiKey: s.apiKey || undefined,
-            // MTP only when a draft count was chosen (auto picks 0 in Normal mode → no MTP, no extra VRAM)
-            spec: cfg.spec === "auto" ? ((lm?.meta?.nextn_layers || lm?.mtp) && cfg.draftMax > 0 ? "draft-mtp" : "none") : cfg.spec,
+            spec,
+            // Quantize draft KV + shrink draft ubatch when MTP is enabled (saves up to ~2.4 GB VRAM)
+            cacheKDraft: isMtp ? cfg.cacheK : undefined,
+            cacheVDraft: isMtp ? cfg.cacheV : undefined,
+            draftUbatch: isMtp ? 16 : undefined,
             // separate "mtp-*.gguf" draft head: only needed when the model file has no built-in MTP layer
             mtp: lm?.meta?.nextn_layers ? null : lm?.mtp ?? null,
-            draftMax: cfg.draftMax,
+            draftMax: isMtp ? cfg.draftMax : 0,
             mmprojCpu: cfg.mmprojCpu,
             // safety net: thinking may use at most ~45% of the memory, then the model must answer
             // thinking limit follows the chosen depth (Low ≈ 4 min, Medium ≈ 8 min, High ≈ 23 min at ~8 tok/s)
             reasoningBudget: Math.min({ low: 2048, medium: 4096, high: 12000 }[s.thinkDepth] ?? 4096, Math.floor(cfg.ctx * 0.45)),
-            ubatch: cfg.ubatch,
-            fitMargin: cfg.fitMargin || s.vramReserve || 1280,
+            ubatch: cfg.ubatch || tune.ubatch || undefined,
+            fitMargin: reserve,
             mlock: cfg.mlock,
             alias: lm?.file.replace(/\.gguf$/, "") ?? "local",
             extra: [
               ...cfg.extra.split(/\s+/).filter(Boolean),
-              // faster CPU-side weights for MoE models that sit partly in RAM (not combined with mlock or a manual -lm)
+              // faster CPU-side weights when explicitly selected (not combined with mlock or a manual -lm)
               ...(tune.loadMode && !cfg.mlock && !/(^|\s)(-lm|--load-mode)\s/.test(cfg.extra) ? ["-lm", tune.loadMode] : []),
             ],
           });

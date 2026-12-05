@@ -1,6 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, type HTMLAttributes, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { Check, ChevronDown, X } from "lucide-react";
 import { useStore } from "../lib/store";
+import { t } from "../lib/i18n";
 
 /** false when animations are switched off in Settings or by the system */
 export function motionOn() {
@@ -95,6 +97,57 @@ export function Chaser({ className = "" }: { className?: string }) {
       <i />
       <i />
     </span>
+  );
+}
+
+export type ActivityKind = "loading" | "thinking" | "cooking" | "writing" | "searching" | "running" | "compacting";
+
+const ACTIVITY_LABELS: Record<ActivityKind, string> = {
+  loading: "Loading…",
+  thinking: "Thinking…",
+  cooking: "Cooking…",
+  writing: "Writing…",
+  searching: "Searching…",
+  running: "Running…",
+  compacting: "Compacting memory…",
+};
+
+/** Contextual animated status line ("Loading…", "Thinking…", "Cooking…", "Writing…", etc.) with live timer. */
+export function ActivityStatus({
+  kind,
+  label,
+  detail,
+  meta,
+  started,
+  className = "",
+}: {
+  kind: ActivityKind;
+  label?: string;
+  detail?: ReactNode;
+  meta?: ReactNode;
+  started?: number;
+  className?: string;
+}) {
+  const [elapsed, setElapsed] = useState(() => (started ? Math.max(0, Math.floor((Date.now() - started) / 1000)) : 0));
+  useEffect(() => {
+    if (!started) return;
+    setElapsed(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    const i = setInterval(() => setElapsed(Math.max(0, Math.floor((Date.now() - started) / 1000))), 1000);
+    return () => clearInterval(i);
+  }, [started]);
+  return (
+    <div className={`activity-pill act-${kind} ${className}`}>
+      <Chaser />
+      <span className="act-label">{label ?? t(ACTIVITY_LABELS[kind])}</span>
+      {detail && <span className="act-detail ellipsis">{detail}</span>}
+      {(meta || (started && elapsed > 0)) && (
+        <span className="act-meta mono">
+          {meta}
+          {meta && started && elapsed > 0 ? " · " : ""}
+          {started && elapsed > 0 ? `${elapsed}s` : ""}
+        </span>
+      )}
+    </div>
   );
 }
 
@@ -244,6 +297,195 @@ export function useClickOutside<T extends HTMLElement>(onOut: () => void) {
     return () => document.removeEventListener("mousedown", h);
   }, [onOut]);
   return ref;
+}
+
+export interface SelectOption<T extends string = string> {
+  value: T;
+  label: string;
+  hint?: string;
+  disabled?: boolean;
+}
+
+/**
+ * Custom dropdown menu matching NiceAI's dark/light palette (avoids WebKitGTK's native KDE popup).
+ * Renders its menu into `.app` via portal so it is never clipped by modals or scroll containers.
+ */
+export function Select<T extends string = string>({
+  value,
+  options,
+  onChange,
+  className = "",
+  title,
+  placeholder,
+  placement = "auto",
+  align = "left",
+  disabled,
+}: {
+  value: T;
+  options: SelectOption<T>[];
+  onChange: (value: T) => void;
+  className?: string;
+  title?: string;
+  placeholder?: string;
+  placement?: "auto" | "up" | "down";
+  align?: "left" | "right";
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [hi, setHi] = useState(0);
+  const [pos, setPos] = useState<{ top?: number; bottom?: number; left: number; minWidth: number; maxHeight: number; up: boolean } | null>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const selected = options.find((o) => o.value === value);
+
+  const updatePos = () => {
+    const el = btnRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const gap = 5;
+    const estH = Math.min(280, options.length * 32 + 12);
+    const spaceBelow = window.innerHeight - r.bottom - gap - 8;
+    const spaceAbove = r.top - gap - 8;
+    const up = placement === "up" || (placement === "auto" && spaceBelow < estH && spaceAbove > spaceBelow);
+    const minW = Math.max(r.width, 130);
+    let left = align === "right" ? r.right - minW : r.left;
+    left = Math.max(8, Math.min(left, window.innerWidth - minW - 8));
+    setPos({
+      top: up ? undefined : r.bottom + gap,
+      bottom: up ? window.innerHeight - r.top + gap : undefined,
+      left,
+      minWidth: minW,
+      maxHeight: Math.max(120, Math.min(300, up ? spaceAbove : spaceBelow)),
+      up,
+    });
+  };
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePos();
+    const idx = Math.max(0, options.findIndex((o) => o.value === value));
+    setHi(idx);
+  }, [open, value, options.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (!btnRef.current?.contains(target) && !menuRef.current?.contains(target)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        btnRef.current?.focus();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setHi((i) => (i + 1) % Math.max(1, options.length));
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setHi((i) => (i - 1 + Math.max(1, options.length)) % Math.max(1, options.length));
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        setHi(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        setHi(Math.max(0, options.length - 1));
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        const opt = options[hi];
+        if (opt && !opt.disabled) {
+          onChange(opt.value);
+          setOpen(false);
+          btnRef.current?.focus();
+        }
+      }
+    };
+    const onScroll = (e: Event) => {
+      if (menuRef.current?.contains(e.target as Node)) return;
+      setOpen(false);
+    };
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", updatePos);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", updatePos);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [open, hi, options, onChange]);
+
+  const portalRoot = typeof document !== "undefined" ? document.querySelector(".app") ?? document.body : null;
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        disabled={disabled}
+        title={title}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        className={`cs-trigger ${open ? "open" : ""} ${className}`}
+        onClick={() => !disabled && setOpen((v) => !v)}
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+      >
+        <span className="ellipsis">{selected?.label ?? placeholder ?? value}</span>
+        <ChevronDown size={13} className="cs-chev" />
+      </button>
+      {open && pos && portalRoot &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="listbox"
+            className={`cs-menu ${pos.up ? "up" : ""}`}
+            style={{
+              top: pos.top,
+              bottom: pos.bottom,
+              left: pos.left,
+              minWidth: pos.minWidth,
+              maxHeight: pos.maxHeight,
+            }}
+          >
+            {options.map((o, i) => {
+              const isSel = o.value === value;
+              return (
+                <button
+                  key={o.value}
+                  type="button"
+                  role="option"
+                  aria-selected={isSel}
+                  disabled={o.disabled}
+                  className={`cs-opt ${isSel ? "on" : ""} ${i === hi ? "hi" : ""}`}
+                  onMouseEnter={() => setHi(i)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    if (o.disabled) return;
+                    onChange(o.value);
+                    setOpen(false);
+                    btnRef.current?.focus();
+                  }}
+                >
+                  <span className="cs-opt-text">
+                    <span className="ellipsis">{o.label}</span>
+                    {o.hint && <span className="muted small ellipsis">{o.hint}</span>}
+                  </span>
+                  {isSel && <Check size={13} className="cs-check" />}
+                </button>
+              );
+            })}
+          </div>,
+          portalRoot,
+        )}
+    </>
+  );
 }
 
 export function Empty({ icon, title, text, children }: { icon: ReactNode; title: string; text?: string; children?: ReactNode }) {
