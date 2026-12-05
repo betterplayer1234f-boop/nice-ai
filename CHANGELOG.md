@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.2.0] - 2026-12-05
+
+A real coding harness for the Code page.
+
+### Talking with the agent
+- **It asks instead of guessing** — question cards with clickable answers (Alt+1-4), multi-select, your own answer or Skip.
+- **Plan mode** (Ask · Plan · Agent): researches read-only, then shows a plan you approve ("Approve & build") or send back with feedback.
+- **Type while it works** — your message is queued and reaches the agent at its next step.
+- **Esc** stops, **↑/↓** earlier prompts, **Shift+Tab** switches modes.
+- **Desktop notification** when it finishes or needs you while NiceAI is in the background.
+
+### Safety
+- **Permission modes:** Ask first · Accept edits · Auto.
+- **Always allow** a command for the project (precise: `npm run lint` allows only that script).
+- **Dangerous commands** (`rm -rf`, `sudo`, force-push, `curl | sh` …) always ask, in red — even in Auto.
+- **Rewind** from any of your messages: undo file changes, or also the chat after it. `/undo` for the last task.
+- Won't edit a file that changed on disk since it last read it.
+
+### Memory & commands
+- **NICEAI.md** project memory (also reads CLAUDE.md / AGENTS.md). `/init` writes it, `# note` adds to it.
+- **@file** mentions with autocomplete.
+- **Slash commands:** /init /plan /review /fix /test /commit /compact /undo /memory /cost /clear /export /help, plus your own in `.niceai/commands/*.md` (with `$ARGUMENTS`).
+
+### Tools & sessions
+- Search with regex, file filters and context lines; `replace_all`; git status / log / commit.
+- Instant syntax check after every edit (JS, JSON, Python, shell).
+- Several sessions per project (switch, rename, delete) and Markdown export.
+
 ## [1.1.4] - 2026-12-04
 
 ### New
