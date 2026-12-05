@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.3.0] - 2026-12-05
+
+Huge context at full speed, a better Create page, and a smoother Code page.
+
+### Speed & context
+- **Up to 512k context on 12 GB GPUs** at about the same speed: MoE models keep attention and shared weights on the GPU and turn the remaining VRAM into a smart expert cache (`--moe-cache-mib`), with a tighter batch at very long context.
+- Uses live free VRAM, physical cores for generation and all threads for prefill (optional core pinning).
+- Choose K and V cache precision separately, MTP or N-gram speculative decoding, and turn the vision add-on off to save ~1 GB VRAM.
+- The agent's project list stays stable between turns, so the prompt cache hits and replies start faster.
+
+### Code
+- Live status while the agent works (thinking, writing, running, searching, compacting).
+- Run or re-run command cards directly; waits for a model that is still loading instead of failing.
+- The agent no longer stops on "memory full" when it can make room: tidies old tool output first, then summarizes.
+- 128k context by default and no more blind file rewrites after a summary.
+- Terminal: reliable copy & paste (Ctrl+Shift+C/V, middle-click).
+
+### Create
+- Finds image and video models in your folders automatically (full checkpoints and split diffusion folders).
+- Your own models, samplers, aspect presets, video lengths, and picture input (edit, img2img, start frame).
+
+### Everywhere
+- Shared Markdown renderer with working Copy, Save, Preview and ▶ Run on code blocks.
+- Reliable clipboard on Linux.
+
 ## [1.2.0] - 2026-12-05
 
 A real coding harness for the Code page.
