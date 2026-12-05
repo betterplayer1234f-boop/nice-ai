@@ -1467,6 +1467,24 @@ const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n)
 /** Compact the agent's memory when the last prompt filled more than this share of the context. */
 const COMPACT_AT = 0.7;
 
+/** Tokens to keep free for the next answer: the thinking budget plus room for the reply / file contents. */
+function answerRoom(): number {
+  const think = useCode.getState().thinking ? ({ low: 2048, medium: 4096, high: 12000 }[useStore.getState().settings.thinkDepth] ?? 4096) : 0;
+  return think + 8192;
+}
+
+/** Rough prompt size of a history (images count ~1200 tokens, not their base64 size). */
+function estimateTokens(api: ApiMsg[], sys: string): number {
+  let chars = sys.length;
+  for (const m of api) {
+    const c = m.content;
+    if (Array.isArray(c)) for (const p of c as { type?: string; text?: string }[]) chars += p.type === "image_url" ? 3800 : (p.text ?? "").length;
+    else chars += typeof c === "string" ? c.length : 0;
+    chars += JSON.stringify(m.tool_calls ?? "").length + (m.reasoning_content?.length ?? 0);
+  }
+  return Math.round(chars / 3.2);
+}
+
 /** Readable transcript of api messages for the summarizer (long parts cut). */
 function transcript(msgs: ApiMsg[]): string {
   const cut = (t: string, n: number) => (t.length > n ? t.slice(0, n) + ` …(+${t.length - n} chars)` : t);
@@ -1661,6 +1679,30 @@ export async function runAgent(userText: string, contextNote?: string[], images:
     let sinceTick = 0;
     let planNudged = false;
     let taskIdx = st.api.length;
+    /** Summarize older steps; returns false when it could not free memory. */
+    const compactNow2 = async (before: number): Promise<boolean> => {
+      const tid = uid();
+      pushItem({ kind: "tool", id: tid, name: "compact", args: {}, status: "running", summary: `Memory ${Math.round((before / nCtx) * 100)}% full — summarizing earlier steps…` });
+      try {
+        const next = await compactHistory(base!, api, taskIdx, ctrl!.signal, tid);
+        if (next) {
+          api.splice(0, api.length, ...next);
+          taskIdx = 0;
+          const est = estimateTokens(api, sys);
+          stats.lastIn = est;
+          useCode.setState({ taskStats: { ...stats }, api: [...api] });
+          patchItem(tid, { status: "done", summary: `Compacted memory: ${fmtK(before)} → ~${fmtK(est)} tokens` });
+          return est < before * 0.8;
+        }
+        patchItem(tid, { status: "done", summary: "Memory is full, but there was nothing older to compact" });
+      } catch (e) {
+        if ((e as Error).name === "AbortError") throw e;
+        patchItem(tid, { status: "error", summary: "Could not compact memory — shortening old steps instead", output: String(e) });
+      }
+      stats.lastIn = 0;
+      return false;
+    };
+    let lengthRetried = false;
     for (let round = 0; round < 100; round++) {
       // plan approved mid-task → agent mode: new instructions and tools
       if (useCode.getState().mode !== sysMode) {
@@ -1671,29 +1713,9 @@ export async function runAgent(userText: string, contextNote?: string[], images:
       // messages the user typed while the agent was working
       deliverQueue(api);
       // long run? compact older steps into a summary before the memory gets slow or full
-      if (round > 0 && stats.lastIn > nCtx * COMPACT_AT) {
-        const tid = uid();
-        const before = stats.lastIn;
-        pushItem({ kind: "tool", id: tid, name: "compact", args: {}, status: "running", summary: `Memory ${Math.round((before / nCtx) * 100)}% full — summarizing earlier steps…` });
-        try {
-          const next = await compactHistory(base, api, taskIdx, ctrl.signal, tid);
-          if (next) {
-            api.splice(0, api.length, ...next);
-            taskIdx = 0;
-            const est = Math.round((sys.length + JSON.stringify(api).length) / 3.2);
-            stats.lastIn = est;
-            useCode.setState({ taskStats: { ...stats }, api: [...api] });
-            patchItem(tid, { status: "done", summary: `Compacted memory: ${fmtK(before)} → ~${fmtK(est)} tokens` });
-          } else {
-            patchItem(tid, { status: "done", summary: "Memory is full, but there was nothing older to compact" });
-            stats.lastIn = 0;
-          }
-        } catch (e) {
-          if ((e as Error).name === "AbortError") throw e;
-          patchItem(tid, { status: "error", summary: "Could not compact memory — shortening old steps instead", output: String(e) });
-          stats.lastIn = 0;
-        }
-      }
+      // compact before the memory gets too full for the next answer (thinking + reply + file contents)
+      const used = stats.lastIn || estimateTokens(api, sys);
+      if ((round > 0 || taskIdx > 0) && (used > nCtx * COMPACT_AT || used + answerRoom() > nCtx)) await compactNow2(used);
       trimHistory(api, nCtx - Math.round(sys.length / 3.2));
       const aid = uid();
       pushItem({ kind: "assistant", id: aid, text: "", reasoning: "", streaming: true });
@@ -1787,9 +1809,17 @@ export async function runAgent(userText: string, contextNote?: string[], images:
       if (r.timings?.predicted_per_second) app.setTps(r.timings.predicted_per_second);
       if (!r.content && !r.reasoning) useCode.setState((s) => ({ items: s.items.filter((i) => i.id !== aid) }));
       if (r.finish === "length") {
-        pushItem({ kind: "assistant", id: uid(), text: "", reasoning: "", error: memoryFullMsg() });
+        // the answer ran out of room: drop the cut-off attempt, summarize, and redo this step once
+        if (!lengthRetried && (await compactNow2(stats.lastIn || estimateTokens(api, sys) + (r.timings?.predicted_n ?? 0)))) {
+          lengthRetried = true;
+          useCode.setState((s) => ({ items: s.items.filter((i) => i.id !== aid) }));
+          round--;
+          continue;
+        }
+        pushItem({ kind: "assistant", id: uid(), text: "", reasoning: "", error: memoryFullMsg("code") });
         break;
       }
+      lengthRetried = false;
       if (!r.toolCalls.length) {
         api.push({ role: "assistant", content: r.content });
         if (useCode.getState().queue.length) continue; // the user wrote something meanwhile: answer that too

@@ -15,13 +15,18 @@ interface ApiMsg {
   reasoning_content?: string;
 }
 
-/** Qwen3.8 template: xhigh (default, very long) / medium / low. */
-export function memoryFullMsg() {
+/** Shown when an answer ran out of context ("memory") even after NiceAI tried to make room. */
+export function memoryFullMsg(where: "chat" | "code" = "chat") {
   const st = useStore.getState();
-  const n = st.engines.chat?.nCtx ?? 0;
-  return st.settings.lang === "de"
-    ? `Das Gedächtnis ist voll (${Math.round(n / 1024)}k Tokens). Starte einen neuen Chat, stell „Denktiefe“ niedriger oder nimm „Qualität“.`
-    : `The chat memory is full (${Math.round(n / 1024)}k tokens). Start a new chat, lower the thinking depth, or switch to Quality.`;
+  const n = Math.round((st.engines.chat?.nCtx ?? 0) / 1024);
+  const de = st.settings.lang === "de";
+  if (where === "code")
+    return de
+      ? `Das Gedächtnis des Modells (${n}k Tokens) ist voll – auch nach dem Zusammenfassen. Starte eine neue Sitzung (+), stell die Denktiefe niedriger, oder gib dem Modell mehr Kontext (Modelle → Einstellungen, z. B. 128k).`
+      : `The model's memory (${n}k tokens) is full — even after summarizing. Start a new session (+), lower the thinking depth, or give the model more context (Models → settings, e.g. 128k).`;
+  return de
+    ? `Das Gedächtnis des Modells (${n}k Tokens) ist voll. Starte einen neuen Chat, stell die Denktiefe niedriger, oder gib dem Modell mehr Kontext (Modelle → Einstellungen).`
+    : `The model's memory (${n}k tokens) is full. Start a new chat, lower the thinking depth, or give the model more context (Models → settings).`;
 }
 
 /** True when the tail of the text already appeared several times → the model is stuck in a loop. */
